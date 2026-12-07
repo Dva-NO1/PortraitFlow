@@ -1,0 +1,71 @@
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer InLowBuf { vec4 in_low[]; };
+layout(std430, set = 0, binding = 1) readonly buffer InHighBuf { vec4 in_high[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer OutLowBuf { vec4 out_low[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer OutHighBuf { vec4 out_high[]; };
+
+layout(push_constant) uniform PC {
+    int width;
+    int roi_x;
+    int roi_y;
+    int roi_w;
+    int roi_h;
+    float strength;
+    float glow;
+    float warmth;
+} pc;
+
+float pf_clamp(float x, float lo, float hi) {
+    return min(max(x, lo), hi);
+}
+
+float pf_luma(float r, float g, float b) {
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+float pf_smoothstep(float e0, float e1, float x) {
+    float denom = e1 - e0;
+    if (denom <= 0.0) {
+        return x >= e1 ? 1.0 : 0.0;
+    }
+    float t = pf_clamp((x - e0) / denom, 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+float pf_skin_weight(float r, float g, float b) {
+    float rg = pf_smoothstep(0.01, 0.14, r - g);
+    float gb = pf_smoothstep(-0.02, 0.10, g - b);
+    float rb = pf_smoothstep(0.03, 0.22, r - b);
+    float lum = pf_luma(r, g, b);
+    float lum_w = pf_smoothstep(0.05, 0.18, lum) * (1.0 - pf_smoothstep(0.88, 0.99, lum));
+    return pf_clamp(rg * gb * rb * lum_w, 0.0, 1.0);
+}
+
+void main() {
+    int lx = int(gl_GlobalInvocationID.x);
+    int ly = int(gl_GlobalInvocationID.y);
+    if (lx >= pc.roi_w || ly >= pc.roi_h) return;
+    int x = pc.roi_x + lx;
+    int y = pc.roi_y + ly;
+    int idx = y * pc.width + x;
+
+    vec4 l = in_low[idx];
+    float lum = pf_luma(l.x, l.y, l.z);
+    float mask = 0.25 + 0.75 * pf_skin_weight(l.x, l.y, l.z);
+    float s = pc.strength * mask;
+    float sheen = pf_smoothstep(0.22, 0.72, lum) * (1.0 - pf_smoothstep(0.78, 0.99, lum));
+    float glow_add = s * pc.glow * sheen * 0.14;
+    out_low[idx] = vec4(
+        pf_clamp(l.x + glow_add + pc.warmth * 0.06 * s, 0.0, 1.0),
+        pf_clamp(l.y + glow_add * 0.96 + pc.warmth * 0.015 * s, 0.0, 1.0),
+        pf_clamp(l.z + glow_add * 0.94 - pc.warmth * 0.03 * s, 0.0, 1.0),
+        l.w);
+
+    vec4 h = in_high[idx];
+    float pos_h = max(0.0, pf_luma(h.x, h.y, h.z));
+    float spec_boost = 1.0 + s * pc.glow * pf_smoothstep(0.005, 0.05, pos_h) * 0.35;
+    out_high[idx] = vec4(h.x * spec_boost, h.y * spec_boost, h.z * spec_boost, h.w);
+}

@@ -67,6 +67,59 @@ size_t find_index(const std::vector<NodeId>& order, NodeId id) {
     return order.size();
 }
 
+void verify_gpu_segmented_timing(ComputeBackend& gpu,
+                                 const ImagePtr& src,
+                                 const std::vector<EffectSpec>& specs,
+                                 HostBufferPool& host_pool,
+                                 const std::string& label) {
+    ImagePtr cold_src = src->clone();
+    auto pipe = build_portrait_pipeline(cold_src, specs, true, 4.0f);
+
+    ExecuteOptions cold_opts;
+    cold_opts.tile_size = 128;
+    cold_opts.ensure_host_output = true;
+    ExecutionStats cold_st;
+    auto cold_out = pipe.graph.execute(pipe.output_id, pipe.output_port, gpu, host_pool, cold_opts, &cold_st);
+    PF_EXPECT(cold_out != nullptr, label + " cold segmented timing output null");
+    PF_EXPECT(cold_st.total_ms > 0.0, label + " cold total_ms must be > 0");
+    PF_EXPECT(cold_st.phases.h2d_ms > 0.0, label + " cold run must record positive h2d_ms");
+    PF_EXPECT(cold_st.phases.d2h_ms > 0.0, label + " readback run must record positive d2h_ms");
+    PF_EXPECT(cold_st.phases.sync_wait_ms >= 0.0, label + " sync_wait_ms must be >= 0");
+    if (cold_st.phases.has_gpu_kernel_timing) {
+        PF_EXPECT(cold_st.phases.gpu_kernel_ms > 0.0,
+                  label + " profiling-enabled backend must record positive gpu_kernel_ms");
+    }
+    const double cold_sum = cold_st.phases.h2d_ms + cold_st.phases.compute_ms +
+                            cold_st.phases.composite_ms + cold_st.phases.d2h_ms +
+                            cold_st.phases.sync_wait_ms + cold_st.phases.graph_overhead_ms;
+    PF_EXPECT(std::fabs(cold_sum - cold_st.total_ms) < 0.05,
+              label + " cold phase sum (" + std::to_string(cold_sum) + ") must match total_ms (" +
+                  std::to_string(cold_st.total_ms) + ")");
+
+    // GPU-only full recompute (source already on device, no D2H readback).
+    ExecuteOptions dev_opts = cold_opts;
+    dev_opts.ensure_host_output = false;
+    dev_opts.force_full_recompute = true;
+    ExecutionStats dev_st;
+    auto dev_out = pipe.graph.execute(pipe.output_id, pipe.output_port, gpu, host_pool, dev_opts, &dev_st);
+    PF_EXPECT(dev_out != nullptr, label + " GPU-only segmented timing output null");
+    PF_EXPECT(dev_st.total_ms > 0.0, label + " GPU-only total_ms must be > 0");
+    PF_EXPECT(dev_st.phases.h2d_ms == 0.0, label + " warm source should have zero h2d_ms");
+    PF_EXPECT(dev_st.phases.d2h_ms == 0.0, label + " GPU-only run must have zero d2h_ms");
+    PF_EXPECT(dev_st.phases.compute_ms + dev_st.phases.sync_wait_ms > 0.0,
+              label + " GPU-only run must record compute/sync time");
+    if (dev_st.phases.has_gpu_kernel_timing) {
+        PF_EXPECT(dev_st.phases.gpu_kernel_ms > 0.0,
+                  label + " GPU-only run with kernel profiling must record positive gpu_kernel_ms");
+    }
+    const double dev_sum = dev_st.phases.h2d_ms + dev_st.phases.compute_ms +
+                           dev_st.phases.composite_ms + dev_st.phases.d2h_ms +
+                           dev_st.phases.sync_wait_ms + dev_st.phases.graph_overhead_ms;
+    PF_EXPECT(std::fabs(dev_sum - dev_st.total_ms) < 0.05,
+              label + " GPU-only phase sum (" + std::to_string(dev_sum) + ") must match total_ms (" +
+                  std::to_string(dev_st.total_ms) + ")");
+}
+
 }  // namespace
 
 void test_dag_cycle_detection_and_topological_order() {
@@ -490,37 +543,16 @@ void test_p0_segmented_timing_accounting() {
     // 2. OpenCL backend segmented timing check (cold upload, GPU-only no D2H, and readback D2H).
     auto ocl = create_opencl_backend();
     if (ocl && ocl->is_available()) {
-        ImagePtr cold_src = src->clone();
-        auto pipe = build_portrait_pipeline(cold_src, specs, true, 4.0f);
+        verify_gpu_segmented_timing(*ocl, src, specs, host_pool, "OpenCL");
+    }
 
-        ExecuteOptions cold_opts;
-        cold_opts.tile_size = 128;
-        cold_opts.ensure_host_output = true;
-        ExecutionStats cold_st;
-        pipe.graph.execute(pipe.output_id, pipe.output_port, *ocl, host_pool, cold_opts, &cold_st);
-        PF_EXPECT(cold_st.phases.h2d_ms > 0.0, "OpenCL cold run must record positive h2d_ms");
-        PF_EXPECT(cold_st.phases.d2h_ms > 0.0, "OpenCL readback run must record positive d2h_ms");
-        PF_EXPECT(cold_st.phases.sync_wait_ms >= 0.0, "OpenCL sync_wait_ms must be >= 0");
-        if (cold_st.phases.has_gpu_kernel_timing) {
-            PF_EXPECT(cold_st.phases.gpu_kernel_ms > 0.0,
-                      "OpenCL profiling-enabled queue must record positive gpu_kernel_ms");
-        }
-        const double cold_sum = cold_st.phases.h2d_ms + cold_st.phases.compute_ms +
-                                cold_st.phases.composite_ms + cold_st.phases.d2h_ms +
-                                cold_st.phases.sync_wait_ms + cold_st.phases.graph_overhead_ms;
-        PF_EXPECT(std::fabs(cold_sum - cold_st.total_ms) < 0.05,
-                  "OpenCL phase sum must match total_ms");
-
-        // GPU-only full recompute (source already on device, no D2H readback).
-        ExecuteOptions dev_opts = cold_opts;
-        dev_opts.ensure_host_output = false;
-        dev_opts.force_full_recompute = true;
-        ExecutionStats dev_st;
-        pipe.graph.execute(pipe.output_id, pipe.output_port, *ocl, host_pool, dev_opts, &dev_st);
-        PF_EXPECT(dev_st.phases.h2d_ms == 0.0, "Warm source should have zero h2d_ms");
-        PF_EXPECT(dev_st.phases.d2h_ms == 0.0, "GPU-only run must have zero d2h_ms");
-        PF_EXPECT(dev_st.phases.compute_ms + dev_st.phases.sync_wait_ms > 0.0,
-                  "GPU-only run must record compute/sync time");
+    // 3. Vulkan backend segmented timing check (cold upload, GPU-only no D2H, and readback D2H).
+    auto vk = create_vulkan_backend();
+    if (vk && vk->is_available()) {
+        verify_gpu_segmented_timing(*vk, src, specs, host_pool, "Vulkan");
+    } else {
+        PF_EXPECT(vk != nullptr && !vk->unavailability_reason().empty(),
+                  "unavailable Vulkan backend must provide unavailability_reason()");
     }
 }
 

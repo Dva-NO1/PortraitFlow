@@ -29,3 +29,22 @@
 
 3. **P0 只测不改的边界控制**
    - **决策**：P0 阶段通过分段计时定位出「33MP 导出 `ensure_host` 触发约 500 MB 裸内存分配导致 `~17 ms` Overhead」以及「100% ROI 冷缓存整图 H2D 上传」两项瓶颈，本阶段仅在 [p0-bottleneck-analysis.md](p0-bottleneck-analysis.md) 忠实记录数据与成因，不提前混入 P3 内存/流式改造，保证各阶段演进与基准前后可对比。
+
+---
+
+## Stage P1 决策（2026-12-07）
+
+1. **Vulkan 头文件与 SPIR-V 着色器可复现构建方案**
+   - **背景**：本机未安装完整 Vulkan SDK，且不得要求所有拉取仓库的开发者本地必须预装 `glslc` 或 `vulkan-1.lib`。
+   - **决策**：
+     - 在 `CMakeLists.txt` 中优先查找本机 `VulkanHeaders` / `VULKAN_SDK`，未找到时通过 `FetchContent` 自动获取官方 `KhronosGroup/Vulkan-Headers` (`vulkan-sdk-1.4.341.0`)；
+     - 运行时通过 `src/backend/vulkan_loader.hpp` (`VK_NO_PROTOTYPES=1`) 动态加载系统 `vulkan-1.dll` / `libvulkan.so.1`，消除链接期 SDK 依赖；
+     - 7 个 `.comp` 计算着色器源码全部保留在 `src/backend/shaders/`，由会话 scratch 中的官方 `glslang 16.7.0` (`-V --target-env vulkan1.2 --spirv-val -O`) 编译校验后，打包生成随仓库分发的标准 C++17 SPIR-V 字节码头文件 `vulkan_spv_shaders.hpp`，使克隆仓库的任意环境无需本地安装 `glslc` 即可直接构建并运行真实 Vulkan Compute。
+
+2. **Vulkan Staging `HOST_CACHED` 内存选型与按阶段内存屏障**
+   - **背景**：首轮 Vulkan 基准实测发现，默认选用无缓存写合并内存（`HOST_VISIBLE | HOST_COHERENT`）进行 D2H CPU `memcpy` 时，1920x1280 回读耗高达 `181 ms`（33MP 高达 `2283 ms`）；同时在 532 个互不重叠图块间逐块插入 `vkCmdPipelineBarrier` 会导致 GPU 流水线反复排空。
+   - **决策**：
+     - Staging 缓冲优先申请 `HOST_VISIBLE | HOST_COHERENT | HOST_CACHED`（回退 `HOST_VISIBLE | HOST_CACHED` 配合显式 Flush/Invalidate）；
+     - 同一算子内所有互不重叠的 `Tile` 共享同一套 `VkDescriptorSet` 与 `VkPipeline` 绑定，仅在跨算子/跨 Pass 边界插入一次 `SHADER_WRITE -> SHADER_READ | SHADER_WRITE` 屏障。
+   - **实测效果**：1920x1280 预览 D2H 从 `181 ms` 降至 `8.3 ms`（约 **21.8x**），1920x1280 GPU 驻留全量算力达到 `3.13 ms`（增量末节点 `1.17 ms`）。
+

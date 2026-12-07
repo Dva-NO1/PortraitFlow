@@ -9,8 +9,10 @@ option(PORTRAITFLOW_BUILD_TESTS "Build PortraitFlow unit tests" ON)
 option(PORTRAITFLOW_BUILD_BENCH "Build PortraitFlow benchmark CLI" ON)
 option(PORTRAITFLOW_BUILD_EXAMPLES "Build PortraitFlow example CLI" ON)
 option(PORTRAITFLOW_ENABLE_OPENCL "Enable runtime-loaded OpenCL GPU backend" ON)
+option(PORTRAITFLOW_ENABLE_VULKAN "Enable runtime-loaded Vulkan Compute backend" ON)
 
 find_package(Threads REQUIRED)
+include(FetchContent)
 
 set(PORTRAITFLOW_CORE_SOURCES
     src/core/image.cpp
@@ -48,6 +50,37 @@ if(PORTRAITFLOW_ENABLE_OPENCL)
     target_compile_definitions(PortraitFlow PUBLIC PORTRAITFLOW_ENABLE_OPENCL=1)
 else()
     target_compile_definitions(PortraitFlow PUBLIC PORTRAITFLOW_ENABLE_OPENCL=0)
+endif()
+
+if(PORTRAITFLOW_ENABLE_VULKAN)
+    find_package(VulkanHeaders QUIET)
+    if(TARGET Vulkan::Headers)
+        target_link_libraries(PortraitFlow PRIVATE Vulkan::Headers)
+    else()
+        find_path(PORTRAITFLOW_VULKAN_INCLUDE_DIR vulkan/vulkan.h
+            HINTS ENV VULKAN_SDK
+            PATH_SUFFIXES Include include
+        )
+        if(PORTRAITFLOW_VULKAN_INCLUDE_DIR)
+            target_include_directories(PortraitFlow PRIVATE "${PORTRAITFLOW_VULKAN_INCLUDE_DIR}")
+        else()
+            message(STATUS "PortraitFlow: Vulkan-Headers not found locally; fetching via FetchContent...")
+            FetchContent_Declare(
+                vulkan_headers
+                URL https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/vulkan-sdk-1.4.341.0.tar.gz
+                DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+            )
+            FetchContent_MakeAvailable(vulkan_headers)
+            if(TARGET Vulkan::Headers)
+                target_link_libraries(PortraitFlow PRIVATE Vulkan::Headers)
+            else()
+                target_include_directories(PortraitFlow PRIVATE "${vulkan_headers_SOURCE_DIR}/include")
+            endif()
+        endif()
+    endif()
+    target_compile_definitions(PortraitFlow PUBLIC PORTRAITFLOW_ENABLE_VULKAN=1)
+else()
+    target_compile_definitions(PortraitFlow PUBLIC PORTRAITFLOW_ENABLE_VULKAN=0)
 endif()
 
 if(UNIX AND NOT APPLE)

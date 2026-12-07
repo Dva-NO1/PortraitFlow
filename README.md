@@ -32,7 +32,7 @@ flowchart TD
 
     BACKEND --> CPU["CPU 多线程参考后端（ThreadPool + 分块并行）"]
     BACKEND --> OCL["OpenCL GPU 后端（动态加载 OpenCL.dll，已实测）"]
-    BACKEND --> VK["Vulkan Compute 后端（接口预留，待补）"]
+    BACKEND --> VK["Vulkan Compute 后端（动态加载 vulkan-1.dll + SPIR-V，已实测）"]
 ```
 
 ### 1.2 核心设计要点
@@ -82,9 +82,9 @@ PortraitFlow/
 
 - **必需**：C++17 编译器（Visual Studio 2022 MSVC、LLVM-MinGW / Clang、或 MinGW-w64 GCC）+ CMake >= 3.16（推荐搭配 Ninja）。
 - **OpenCL GPU 后端**：**无需安装 OpenCL SDK**。引擎通过自包含最小 OpenCL 1.2 C ABI 头（`src/backend/opencl_loader.hpp`）在运行时动态加载系统 `OpenCL.dll`（Linux 下 `libOpenCL.so.1`），并实时编译内嵌 OpenCL C 内核。只要系统已安装支持 OpenCL 的显卡驱动（如 NVIDIA / AMD 驱动），即可直接启用 GPU 加速；也可通过 `-DPORTRAITFLOW_ENABLE_OPENCL=OFF` 在编译期关闭。
-- **Vulkan Compute 后端**：当前为接口占位（未实现），缺少 Vulkan SDK 头文件（`vulkan/vulkan.h`）与 SPIR-V 编译器（`glslc`），因此不构成构建依赖。
+- **Vulkan Compute 后端**：**无需本机预装完整 Vulkan SDK**。CMake 优先检测本机 `VulkanHeaders` / `VULKAN_SDK`，未找到时通过 `FetchContent` 自动拉取官方 `KhronosGroup/Vulkan-Headers`（`vulkan-sdk-1.4.341.0`）；着色器 GLSL 源码位于 `src/backend/shaders/*.comp`，仓库已附带由官方 `glslang 16.7.0`（`--target-env vulkan1.2 --spirv-val -O`）验证并打包的 SPIR-V 字节码头 `src/backend/shaders/vulkan_spv_shaders.hpp`。运行时通过 `src/backend/vulkan_loader.hpp` 动态加载系统 `vulkan-1.dll`（Linux 下 `libvulkan.so.1`），零 `vulkan-1.lib` 链接依赖；亦可通过 `-DPORTRAITFLOW_ENABLE_VULKAN=OFF` 关闭。
 
-> **本机验证环境说明**：本机未预装 MSVC / Windows SDK / Vulkan SDK，开发与实测使用了本机已有 `CMake 4.0.3`、`Ninja 1.12.1`（来自 `C:\Espressif\tools`），并临时下载便携版 `LLVM-MinGW (clang 23.1.7, x86_64-w64-windows-gnu UCRT)` 至会话临时目录完成编译与实测（未做系统安装、未改注册表、未放入本仓库）；GPU 实测通过系统已有 `C:\Windows\System32\OpenCL.dll` 运行在 `NVIDIA GeForce RTX 5060 Laptop GPU`（OpenCL 3.0 CUDA）上。
+> **本机验证环境说明**：本机未预装 MSVC / Windows SDK / Vulkan SDK，开发与实测使用了本机已有 `CMake 4.0.3`、`Ninja 1.12.1`（来自 `C:\Espressif\tools`），并临时下载便携版 `LLVM-MinGW (clang 23.1.7, x86_64-w64-windows-gnu UCRT)` 与官方 `glslang 16.7.0` 至会话临时目录完成编译、SPIR-V 校验与实测（未做系统安装、未改注册表、未放入本仓库）；GPU 实测通过系统已有 `OpenCL.dll` 与 `vulkan-1.dll` 运行在 `NVIDIA GeForce RTX 5060 Laptop GPU`（OpenCL 3.0 CUDA / Vulkan 1.4.329）上。
 
 ### 2.2 构建命令
 
@@ -117,12 +117,12 @@ ctest --test-dir build --output-on-failure -V
 # 2. 运行演示程序（默认不产生任何本地文件；可加 --out-ppm output.ppm 导出预览图）
 .\build\portraitflow_demo.exe
 
-# 3. 运行完整基准测试（默认同时跑 CPU 与 OpenCL，打印表格并可写入 Markdown）
+# 3. 运行完整基准测试（默认同时跑 CPU / OpenCL / Vulkan，打印表格并可写入 Markdown）
 .\build\portraitflow_bench.exe --output docs/benchmark-results.md
 
 # 基准程序常用参数
 .\build\portraitflow_bench.exe --help
-# --backend cpu|opencl|both
+# --backend cpu|opencl|vulkan|all
 # --preview-w 1920 --preview-h 1280
 # --full-w 7008 --full-h 4672
 # --roi-w 1280 --roi-h 720
@@ -135,27 +135,26 @@ ctest --test-dir build --output-on-failure -V
 
 完整实测表格与方法说明见 [docs/benchmark-results.md](docs/benchmark-results.md)。
 
-- **实测硬件**：32 逻辑线程 CPU；`NVIDIA GeForce RTX 5060 Laptop GPU`（26 CUs，8150 MB VRAM，OpenCL 3.0 CUDA）
+- **实测硬件**：32 逻辑线程 CPU；`NVIDIA GeForce RTX 5060 Laptop GPU`（OpenCL 3.0 CUDA 26 CUs 8150 MB；Vulkan 1.4.329 DEVICE_LOCAL 7899 MB）
 - **边界声明**：所有基准数据基于程序生成的**合成人像测试图**（用于算法正确性、分块接缝与性能验证，**不代表真实照片画质验收**）；`5 / 9 / 15` 项效果叠加通过复用 P1.5 三项算子的不同参数实例进行**架构扩展性模拟**，**不代表 15 种不同美颜算法**。
 
 关键实测指标（`tile_size = 256`，3 项 P1.5 效果共享管线，中位数）：
 
-| 场景 | CPU (32 线程) | OpenCL GPU（含主机回读 D2H） | OpenCL GPU（显存驻留，无 D2H） |
+| 场景 | CPU (32 线程) | OpenCL GPU (含 D2H / 驻留) | Vulkan GPU (含 D2H / 驻留) |
 | --- | ---: | ---: | ---: |
-| 预览档 `1920x1280` 首次冷缓存 | 76.19 ms | 21.76 ms | — |
-| 预览档 `1920x1280` 热缓存命中 | 0.002 ms | 0.004 ms | — |
-| 预览档 `1920x1280` 稳态全量重算 | 59.21 ms | 10.21 ms（D2H `5.22 ms` / 37.5 MB） | 4.05 ms（GPU Kernel `3.56 ms`） |
-| 预览档 `1920x1280` 仅调末节点增量重算 | 8.72 ms | 6.43 ms（D2H `4.98 ms` / 37.5 MB） | 1.32 ms（GPU Kernel `1.16 ms`） |
-| 100% 原像素 ROI `1280x720`（33MP 图）稳态 | 27.58 ms | 7.44 ms（局部 D2H `4.59 ms` / 14.1 MB） | 1.93 ms（GPU Kernel `1.66 ms`） |
-| 100% 原像素 ROI 增量末节点 | 2.41 ms | 4.78 ms（局部 D2H `4.15 ms` / 14.1 MB） | 0.581 ms（GPU Kernel `0.475 ms`） |
-| 33MP 全尺寸导出 `7008x4672` 首次冷缓存 | 961.53 ms | 309.47 ms | — |
-| 33MP 全尺寸导出稳态全量重算 | 832.64 ms | 136.29 ms（D2H `61.47 ms` / 499.6 MB） | 60.13 ms（GPU Kernel `52.94 ms`） |
+| 预览档 `1920x1280` 首次冷缓存 | 87.53 ms | 24.63 ms / — | 30.49 ms / — |
+| 预览档 `1920x1280` 热缓存命中 | 0.002 ms | 0.006 ms / — | 0.003 ms / — |
+| 预览档 `1920x1280` 稳态全量重算 | 68.59 ms | 15.38 ms / **7.98 ms** | 12.81 ms / **3.13 ms** |
+| 预览档 `1920x1280` 仅调末节点增量重算 | 10.78 ms | 9.74 ms / **3.47 ms** | 9.44 ms / **1.17 ms** |
+| 100% 原像素 ROI `1280x720`（33MP 图）稳态 | 61.67 ms | 9.60 ms / **3.56 ms** | 15.35 ms / **6.19 ms** |
+| 100% 原像素 ROI 增量末节点 | 4.04 ms | 6.43 ms / **1.03 ms** | 8.33 ms / **0.539 ms** |
+| 33MP 全尺寸导出 `7008x4672` 首次冷缓存 | 1434.86 ms | 299.99 ms / — | 345.75 ms / — |
+| 33MP 全尺寸导出稳态全量重算 | 901.17 ms | 169.33 ms / **89.67 ms** | 325.02 ms / **167.39 ms** |
 
-多效果共享收益、增量重算与 P0 瓶颈定位实测（预览档 `1920x1280`）：
-- **共享频率基收益（15 项扩展性模拟）**：CPU 从 `453.29 ms` 降至 `180.80 ms`（**2.51x，节省 60.1%**）；OpenCL 从 `59.37 ms` 降至 `26.57 ms`（**2.23x，节省 55.2%**，新增效果边际耗时约 `1.34 ms/eff`）。
-- **增量重算收益（15 项仅改末节点，执行 `2 / 18` 节点）**：CPU **21.00x**（`9.17 ms` vs `192.51 ms`）；OpenCL GPU 驻留 **8.03x**（`1.67 ms` vs `13.39 ms`），含主机回读 **3.35x**（`7.10 ms` vs `23.80 ms`）。
-- **P0 关键路径瓶颈定位**（详见 [docs/p0-bottleneck-analysis.md](docs/p0-bottleneck-analysis.md)）：预览增量路径 **77.4%** 耗时来自 PCIe D2H 回读（`4.98 ms / 6.43 ms`）；33MP 导出中 D2H 占 `61.47 ms` 且未池化的输出宿主分配产生 `~16.95 ms` Overhead；ROI 冷缓存主要受整图 H2D 上传（`49.85 ms`）及首次显存提交等待（`78.86 ms`）影响。
-- **GPU 全链驻留验证（5 项串联）**：`ensure_host_output=true` 时仅 1 次最终 D2H（37.5 MB），`ensure_host_output=false` 时 0 次 D2H，中间节点零主机回读。
+多效果共享收益、增量重算与关键路径实测（预览档 `1920x1280`）：
+- **共享频率基收益（15 项扩展性模拟）**：CPU 从 `551.05 ms` 降至 `229.21 ms`（**2.40x，节省 58.4%**）；OpenCL 从 `72.62 ms` 降至 `24.68 ms`（**2.94x，节省 66.0%**）；Vulkan 从 `40.02 ms` 降至 `20.56 ms`（**1.95x，节省 48.6%**，新增效果边际耗时仅 `0.436 ms/eff`）。
+- **增量重算收益（15 项仅改末节点，执行 `2 / 18` 节点）**：CPU **23.39x**（`10.40 ms` vs `243.29 ms`）；OpenCL GPU 驻留 **9.40x**（`2.56 ms` vs `24.07 ms`）；Vulkan GPU 驻留 **9.87x**（`1.08 ms` vs `10.67 ms`，GPU 硬件 Kernel `0.801 ms`）。
+- **P0 关键路径定位与 P1 Vulkan 验证**（详见 [docs/p0-bottleneck-analysis.md](docs/p0-bottleneck-analysis.md)）：CPU / OpenCL / Vulkan 三端均通过 `max_abs < 1e-3, rmse < 1e-4` 数值一致性校验，OpenCL 与 Vulkan 在 5 项串联下均为 `ensure_host_output=true` 仅 1 次 D2H（37.5 MB）、`ensure_host_output=false` 零 D2H。
 
 ---
 
@@ -166,7 +165,7 @@ ctest --test-dir build --output-on-failure -V
 | **P0** | 性能基线、分段关键路径计时与瓶颈定位 | **已完成** | 已按 5.1 口径分项实测，并实现 H2D / Compute / Composite / Sync Wait / D2H / Overhead / GPU Kernel HW 分段统计，瓶颈报告见 `docs/p0-bottleneck-analysis.md`。 |
 | **P1** | 计算后端抽象层与 CPU 多线程参考后端 | **已完成** | `ComputeBackend` 抽象接口 + 32 线程 `ThreadPool` 分块并行参考实现，与 GPU 严格共用算法语义。 |
 | **P1** | OpenCL GPU 驻留计算后端 | **已完成** | 动态加载系统 `OpenCL.dll`，已在 RTX 5060 实测通过；支持显存池复用、零中间读回、局部 ROI 回读；CPU vs OpenCL 数值一致性单测通过（`max_abs < 1e-3`, `rmse < 1e-4`）。 |
-| **P1** | Vulkan Compute 后端 | **未完成** | 仅保留 `ComputeBackend` 接口与诚实占位（`is_available() == false`），因当前环境缺少 Vulkan SDK 头文件（`vulkan/vulkan.h`）及 `glslc` 着色器编译器，待后续补齐。 |
+| **P1** | Vulkan Compute 后端 | **已完成** | 通过 `FetchContent` 拉取 `Vulkan-Headers`（`vulkan-sdk-1.4.341.0`）并动态加载系统 `vulkan-1.dll`；7 个 GLSL 计算着色器经 `glslang 16.7.0` 编译校验打包为 SPIR-V；已在 RTX 5060 实测通过（19 项单测含 CPU/OpenCL/Vulkan 三端一致性 `< 1e-3`、零接缝分块、局部 ROI 回读、显存池复用与 `VkQueryPool` 硬件计时）。 |
 | **P1.5** | 统一计算图（DAG）与细粒度增量缓存 | **已完成** | 支持节点/端口/参数/环检测/拓扑排序/脏传播/并行分支隔离/旁路开关/重连重排，单测验证未受影响节点 `execution_count` 零增长且输出与全量重算一致（`< 1e-6`）。 |
 | **P1.5** | 非破坏性编辑与预览/ROI/导出统一管线 | **已完成** | 原始图像只读不可变；`PortraitSession` 预览、100% ROI 与原尺寸导出共用同一 DAG 与算子语义。 |
 | **P1.5** | 无缝图块化（Tiling）与 Halo 传播 | **已完成** | 逆拓扑序反推各节点 Halo，支持任意块尺寸（单测覆盖 `0/64/97/128`）零接缝与局部 ROI 精确一致。 |

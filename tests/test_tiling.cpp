@@ -83,6 +83,89 @@ ImageDiffMetrics compare_roi_against_full(const ImageBuffer& full_img,
     return m;
 }
 
+void verify_gpu_roi_crop_consistency(ComputeBackend& gpu,
+                                     const ImagePtr& base_src,
+                                     const std::vector<EffectSpec>& specs,
+                                     const Rect& roi,
+                                     float sigma,
+                                     HostBufferPool& host_pool,
+                                     const std::string& label) {
+    auto gpu_src = base_src->clone();
+    PortraitSession gpu_full_session(gpu_src, specs, true, sigma);
+    auto gpu_full = gpu_full_session.render_export(gpu, host_pool, 0, true);
+    PF_EXPECT(gpu_full != nullptr, label + " full export output null");
+    auto gpu_full_copy = gpu_full->clone();
+
+    const uint64_t expected_roi_bytes =
+        static_cast<uint64_t>(roi.width) * static_cast<uint64_t>(roi.height) * 4ULL * sizeof(float);
+
+    for (int32_t ts : {128, 97}) {
+        auto roi_src = base_src->clone();
+        PortraitSession gpu_roi_session(roi_src, specs, true, sigma);
+        gpu.reset_stats();
+        ExecutionStats gpu_roi_stats;
+        auto gpu_roi = gpu_roi_session.render_roi(roi, gpu, host_pool, ts, true, &gpu_roi_stats);
+        PF_EXPECT(gpu_roi != nullptr, label + " ROI render output null for tile_size=" + std::to_string(ts));
+        const auto gpu_diff = compare_roi_against_full(*gpu_full_copy, *gpu_roi, roi);
+        PF_EXPECT(gpu_diff.max_abs_diff < 1e-5f,
+                  label + " ROI crop (tile_size=" + std::to_string(ts) + ") vs " + label +
+                      " full export max_abs_diff=" + std::to_string(gpu_diff.max_abs_diff) +
+                      " (expected < 1e-5)");
+        PF_EXPECT(gpu_roi_stats.transfers.d2h_transfers == 1,
+                  label + " ROI render should perform exactly 1 partial D2H transfer");
+        PF_EXPECT(gpu_roi_stats.transfers.d2h_bytes == expected_roi_bytes,
+                  label + " ROI readback transferred " + std::to_string(gpu_roi_stats.transfers.d2h_bytes) +
+                      " bytes, expected partial ROI " + std::to_string(expected_roi_bytes) + " bytes");
+    }
+}
+
+void run_gpu_tiling_zero_seam(ComputeBackend& gpu, const std::string& label) {
+    constexpr int32_t W = 384;
+    constexpr int32_t H = 288;
+    constexpr float kSigma = 4.5f;
+
+    auto src = generate_synthetic_portrait(W, H, 2026);
+    HostBufferPool host_pool;
+    const auto specs = make_p15_effect_specs(3);
+
+    auto pipe_full = build_portrait_pipeline(src, specs, true, kSigma);
+    ExecuteOptions full_opts;
+    full_opts.tile_size = 0;
+    full_opts.ensure_host_output = true;
+    full_opts.force_full_recompute = true;
+
+    auto full_out = pipe_full.graph.execute(pipe_full.output_id, pipe_full.output_port,
+                                            gpu, host_pool, full_opts);
+    PF_EXPECT(full_out != nullptr, label + " full-frame output null");
+    auto full_copy = full_out->clone();
+
+    for (int32_t ts : {128, 97}) {
+        auto pipe_tiled = build_portrait_pipeline(src, specs, true, kSigma);
+        ExecuteOptions tiled_opts;
+        tiled_opts.tile_size = ts;
+        tiled_opts.ensure_host_output = true;
+        tiled_opts.force_full_recompute = true;
+
+        auto tiled_out = pipe_tiled.graph.execute(pipe_tiled.output_id, pipe_tiled.output_port,
+                                                  gpu, host_pool, tiled_opts);
+        PF_EXPECT(tiled_out != nullptr,
+                  label + " tiled output null for tile_size=" + std::to_string(ts));
+
+        const auto diff = compare_images(*full_copy, *tiled_out);
+        PF_EXPECT(diff.max_abs_diff < 1e-5f,
+                  label + " tile_size=" + std::to_string(ts) + " vs full-frame max_abs_diff=" +
+                      std::to_string(diff.max_abs_diff) + " (expected < 1e-5)");
+
+        const float seam_full = measure_tile_seam_discontinuity(*full_copy, ts);
+        const float seam_tiled = measure_tile_seam_discontinuity(*tiled_out, ts);
+        PF_EXPECT(std::isfinite(seam_full) && std::isfinite(seam_tiled),
+                  label + " seam discontinuity metric must be finite for tile_size=" + std::to_string(ts));
+        PF_EXPECT(std::fabs(seam_tiled - seam_full) < 1e-3f,
+                  label + " tile_size=" + std::to_string(ts) + " introduced seam spike: tiled=" +
+                      std::to_string(seam_tiled) + " full=" + std::to_string(seam_full));
+    }
+}
+
 }  // namespace
 
 void test_tile_scheduler_partition() {
@@ -218,28 +301,18 @@ void test_roi_crop_consistency() {
                       std::to_string(diff.max_abs_diff) + " (expected < 1e-5)");
     }
 
-    // Also verify ROI consistency on OpenCL GPU when available.
+    // Also verify ROI consistency on OpenCL and Vulkan GPUs when available.
     auto ocl = create_opencl_backend();
     if (ocl && ocl->is_available()) {
-        PortraitSession gpu_full_session(src, specs, true, kSigma);
-        auto gpu_full = gpu_full_session.render_export(*ocl, host_pool, 0, true);
-        auto gpu_full_copy = gpu_full->clone();
+        verify_gpu_roi_crop_consistency(*ocl, src, specs, roi, kSigma, host_pool, "OpenCL");
+    }
 
-        PortraitSession gpu_roi_session(src, specs, true, kSigma);
-        ocl->reset_stats();
-        ExecutionStats gpu_roi_stats;
-        auto gpu_roi = gpu_roi_session.render_roi(roi, *ocl, host_pool, 128, true, &gpu_roi_stats);
-        const auto gpu_diff = compare_roi_against_full(*gpu_full_copy, *gpu_roi, roi);
-        PF_EXPECT(gpu_diff.max_abs_diff < 1e-5f,
-                  "OpenCL ROI crop vs OpenCL full export max_abs_diff=" +
-                      std::to_string(gpu_diff.max_abs_diff) + " (expected < 1e-5)");
-        const uint64_t expected_roi_bytes =
-            static_cast<uint64_t>(roi.width) * static_cast<uint64_t>(roi.height) * 4ULL * sizeof(float);
-        PF_EXPECT(gpu_roi_stats.transfers.d2h_transfers == 1,
-                  "OpenCL ROI render should perform exactly 1 partial D2H transfer");
-        PF_EXPECT(gpu_roi_stats.transfers.d2h_bytes == expected_roi_bytes,
-                  "OpenCL ROI readback transferred " + std::to_string(gpu_roi_stats.transfers.d2h_bytes) +
-                      " bytes, expected partial ROI " + std::to_string(expected_roi_bytes) + " bytes");
+    auto vk = create_vulkan_backend();
+    if (vk && vk->is_available()) {
+        verify_gpu_roi_crop_consistency(*vk, src, specs, roi, kSigma, host_pool, "Vulkan");
+    } else {
+        PF_EXPECT(vk != nullptr && !vk->unavailability_reason().empty(),
+                  "unavailable Vulkan backend must provide unavailability_reason()");
     }
 }
 
@@ -250,48 +323,19 @@ void test_opencl_tiling_zero_seam() {
                   << (ocl ? ocl->unavailability_reason() : "backend creation failed") << "\n";
         return;
     }
+    run_gpu_tiling_zero_seam(*ocl, "OpenCL");
+}
 
-    constexpr int32_t W = 384;
-    constexpr int32_t H = 288;
-    constexpr float kSigma = 4.5f;
-
-    auto src = generate_synthetic_portrait(W, H, 2026);
-    HostBufferPool host_pool;
-    const auto specs = make_p15_effect_specs(3);
-
-    auto pipe_full = build_portrait_pipeline(src, specs, true, kSigma);
-    ExecuteOptions full_opts;
-    full_opts.tile_size = 0;
-    full_opts.ensure_host_output = true;
-    full_opts.force_full_recompute = true;
-
-    auto full_out = pipe_full.graph.execute(pipe_full.output_id, pipe_full.output_port,
-                                            *ocl, host_pool, full_opts);
-    PF_EXPECT(full_out != nullptr, "OpenCL full-frame output null");
-    auto full_copy = full_out->clone();
-
-    for (int32_t ts : {128, 97}) {
-        auto pipe_tiled = build_portrait_pipeline(src, specs, true, kSigma);
-        ExecuteOptions tiled_opts;
-        tiled_opts.tile_size = ts;
-        tiled_opts.ensure_host_output = true;
-        tiled_opts.force_full_recompute = true;
-
-        auto tiled_out = pipe_tiled.graph.execute(pipe_tiled.output_id, pipe_tiled.output_port,
-                                                  *ocl, host_pool, tiled_opts);
-        PF_EXPECT(tiled_out != nullptr, "OpenCL tiled output null for tile_size=" + std::to_string(ts));
-
-        const auto diff = compare_images(*full_copy, *tiled_out);
-        PF_EXPECT(diff.max_abs_diff < 1e-5f,
-                  "OpenCL tile_size=" + std::to_string(ts) + " vs full-frame max_abs_diff=" +
-                      std::to_string(diff.max_abs_diff) + " (expected < 1e-5)");
-
-        const float seam_full = measure_tile_seam_discontinuity(*full_copy, ts);
-        const float seam_tiled = measure_tile_seam_discontinuity(*tiled_out, ts);
-        PF_EXPECT(std::fabs(seam_tiled - seam_full) < 1e-3f,
-                  "OpenCL tile_size=" + std::to_string(ts) + " introduced seam spike: tiled=" +
-                      std::to_string(seam_tiled) + " full=" + std::to_string(seam_full));
+void test_vulkan_tiling_zero_seam() {
+    auto vk = create_vulkan_backend();
+    if (!vk || !vk->is_available()) {
+        PF_EXPECT(vk != nullptr && !vk->unavailability_reason().empty(),
+                  "unavailable Vulkan backend must provide unavailability_reason()");
+        std::cout << "  [SKIP] Vulkan unavailable: "
+                  << (vk ? vk->unavailability_reason() : "backend creation failed") << "\n";
+        return;
     }
+    run_gpu_tiling_zero_seam(*vk, "Vulkan");
 }
 
 }  // namespace portraitflow_tests

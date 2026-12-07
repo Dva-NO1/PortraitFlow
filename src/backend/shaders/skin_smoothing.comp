@@ -1,0 +1,108 @@
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer InLowBuf { vec4 in_low[]; };
+layout(std430, set = 0, binding = 1) readonly buffer InHighBuf { vec4 in_high[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer OutLowBuf { vec4 out_low[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer OutHighBuf { vec4 out_high[]; };
+
+layout(push_constant) uniform PC {
+    int width;
+    int height;
+    int roi_x;
+    int roi_y;
+    int roi_w;
+    int roi_h;
+    int radius;
+    float inv_2sp;
+    float inv_2rg;
+    float strength;
+    float detail_preserve;
+    float skin_protect;
+} pc;
+
+float pf_clamp(float x, float lo, float hi) {
+    return min(max(x, lo), hi);
+}
+
+int pf_clampi(int x, int lo, int hi) {
+    return x < lo ? lo : (x > hi ? hi : x);
+}
+
+float pf_luma(float r, float g, float b) {
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+float pf_smoothstep(float e0, float e1, float x) {
+    float denom = e1 - e0;
+    if (denom <= 0.0) {
+        return x >= e1 ? 1.0 : 0.0;
+    }
+    float t = pf_clamp((x - e0) / denom, 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+float pf_skin_weight(float r, float g, float b) {
+    float rg = pf_smoothstep(0.01, 0.14, r - g);
+    float gb = pf_smoothstep(-0.02, 0.10, g - b);
+    float rb = pf_smoothstep(0.03, 0.22, r - b);
+    float lum = pf_luma(r, g, b);
+    float lum_w = pf_smoothstep(0.05, 0.18, lum) * (1.0 - pf_smoothstep(0.88, 0.99, lum));
+    return pf_clamp(rg * gb * rb * lum_w, 0.0, 1.0);
+}
+
+void main() {
+    int lx = int(gl_GlobalInvocationID.x);
+    int ly = int(gl_GlobalInvocationID.y);
+    if (lx >= pc.roi_w || ly >= pc.roi_h) return;
+    int x = pc.roi_x + lx;
+    int y = pc.roi_y + ly;
+    int idx = y * pc.width + x;
+
+    vec4 c = in_low[idx];
+    float sum_r = 0.0;
+    float sum_g = 0.0;
+    float sum_b = 0.0;
+    float sum_w = 0.0;
+
+    for (int dy = -pc.radius; dy <= pc.radius; ++dy) {
+        int sy = pf_clampi(y + dy, 0, pc.height - 1);
+        int srow = sy * pc.width;
+        float dy2 = float(dy * dy);
+        for (int dx = -pc.radius; dx <= pc.radius; ++dx) {
+            int sx = pf_clampi(x + dx, 0, pc.width - 1);
+            vec4 n = in_low[srow + sx];
+            float dr = n.x - c.x;
+            float dg = n.y - c.y;
+            float db = n.z - c.z;
+            float dist2 = float(dx * dx) + dy2;
+            float color2 = dr * dr + dg * dg + db * db;
+            float w = exp(-dist2 * pc.inv_2sp - color2 * pc.inv_2rg);
+            sum_r += n.x * w;
+            sum_g += n.y * w;
+            sum_b += n.z * w;
+            sum_w += w;
+        }
+    }
+
+    float inv_w = sum_w > 1e-8 ? (1.0 / sum_w) : 1.0;
+    float br = sum_w > 1e-8 ? (sum_r * inv_w) : c.x;
+    float bg = sum_w > 1e-8 ? (sum_g * inv_w) : c.y;
+    float bb = sum_w > 1e-8 ? (sum_b * inv_w) : c.z;
+
+    float mask = (1.0 - pc.skin_protect) + pc.skin_protect * pf_skin_weight(c.x, c.y, c.z);
+    float alpha = pc.strength * mask;
+    out_low[idx] = vec4(
+        c.x + (br - c.x) * alpha,
+        c.y + (bg - c.y) * alpha,
+        c.z + (bb - c.z) * alpha,
+        c.w);
+
+    vec4 h = in_high[idx];
+    float h_mag = sqrt(h.x * h.x + h.y * h.y + h.z * h.z);
+    float blemish = pf_smoothstep(0.015, 0.09, h_mag);
+    float h_atten = alpha * (1.0 - pc.detail_preserve * (1.0 - 0.65 * blemish));
+    float h_scale = 1.0 - pf_clamp(h_atten, 0.0, 0.9);
+    out_high[idx] = vec4(h.x * h_scale, h.y * h_scale, h.z * h_scale, h.w);
+}

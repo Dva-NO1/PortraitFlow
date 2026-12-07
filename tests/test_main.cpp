@@ -20,15 +20,17 @@ void test_tile_scheduler_partition();
 void test_cpu_tiling_zero_seam();
 void test_roi_crop_consistency();
 void test_opencl_tiling_zero_seam();
+void test_vulkan_tiling_zero_seam();
 
 // tests/test_memory_pool.cpp
 void test_host_buffer_pool_reuse();
 void test_graph_host_pool_reuse_and_bounded_peak();
 void test_opencl_pool_reuse_and_gpu_residency();
+void test_vulkan_pool_reuse_and_gpu_residency();
 
 // tests/test_operators_backends.cpp
 void test_p15_operators_effect_and_identity();
-void test_vulkan_honest_stub();
+void test_vulkan_backend_and_three_way_parity();
 void test_session_preview_and_export_consistency();
 void test_opencl_cpu_numerical_parity();
 
@@ -62,6 +64,8 @@ int main() {
          &portraitflow_tests::test_roi_crop_consistency},
         {"tiling/opencl_tiling_zero_seam",
          &portraitflow_tests::test_opencl_tiling_zero_seam},
+        {"tiling/vulkan_tiling_zero_seam",
+         &portraitflow_tests::test_vulkan_tiling_zero_seam},
 
         {"memory_pool/host_buffer_pool_reuse",
          &portraitflow_tests::test_host_buffer_pool_reuse},
@@ -69,11 +73,13 @@ int main() {
          &portraitflow_tests::test_graph_host_pool_reuse_and_bounded_peak},
         {"memory_pool/opencl_pool_reuse_and_gpu_residency",
          &portraitflow_tests::test_opencl_pool_reuse_and_gpu_residency},
+        {"memory_pool/vulkan_pool_reuse_and_gpu_residency",
+         &portraitflow_tests::test_vulkan_pool_reuse_and_gpu_residency},
 
         {"operators_backends/p15_operators_effect_and_identity",
          &portraitflow_tests::test_p15_operators_effect_and_identity},
-        {"operators_backends/vulkan_honest_stub",
-         &portraitflow_tests::test_vulkan_honest_stub},
+        {"operators_backends/vulkan_backend_and_three_way_parity",
+         &portraitflow_tests::test_vulkan_backend_and_three_way_parity},
         {"operators_backends/session_preview_and_export_consistency",
          &portraitflow_tests::test_session_preview_and_export_consistency},
         {"operators_backends/opencl_cpu_numerical_parity",

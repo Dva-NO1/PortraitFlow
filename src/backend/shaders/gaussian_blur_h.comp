@@ -1,0 +1,43 @@
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer SrcBuf { vec4 src[]; };
+layout(std430, set = 0, binding = 1) writeonly buffer TmpBuf { vec4 tmp[]; };
+layout(std430, set = 0, binding = 2) readonly buffer WeightsBuf { float weights[]; };
+
+layout(push_constant) uniform PC {
+    int width;
+    int radius;
+    int roi_x;
+    int roi_y;
+    int roi_w;
+    int roi_h;
+} pc;
+
+int pf_clampi(int x, int lo, int hi) {
+    return x < lo ? lo : (x > hi ? hi : x);
+}
+
+void main() {
+    int lx = int(gl_GlobalInvocationID.x);
+    int ly = int(gl_GlobalInvocationID.y);
+    if (lx >= pc.roi_w || ly >= pc.roi_h) return;
+    int x = pc.roi_x + lx;
+    int y = pc.roi_y + ly;
+    int row_off = y * pc.width;
+
+    float sr = 0.0;
+    float sg = 0.0;
+    float sb = 0.0;
+    for (int k = -pc.radius; k <= pc.radius; ++k) {
+        int sx = pf_clampi(x + k, 0, pc.width - 1);
+        float wk = weights[k + pc.radius];
+        vec4 p = src[row_off + sx];
+        sr += p.x * wk;
+        sg += p.y * wk;
+        sb += p.z * wk;
+    }
+    float sa = src[row_off + x].w;
+    tmp[row_off + x] = vec4(sr, sg, sb, sa);
+}

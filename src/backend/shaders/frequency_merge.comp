@@ -1,0 +1,41 @@
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer InLowBuf { vec4 in_low[]; };
+layout(std430, set = 0, binding = 1) readonly buffer InHighBuf { vec4 in_high[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer OutImgBuf { vec4 out_image[]; };
+
+layout(push_constant) uniform PC {
+    int width;
+    int roi_x;
+    int roi_y;
+    int roi_w;
+    int roi_h;
+    float opacity;
+} pc;
+
+float pf_clamp(float x, float lo, float hi) {
+    return min(max(x, lo), hi);
+}
+
+void main() {
+    int lx = int(gl_GlobalInvocationID.x);
+    int ly = int(gl_GlobalInvocationID.y);
+    if (lx >= pc.roi_w || ly >= pc.roi_h) return;
+    int x = pc.roi_x + lx;
+    int y = pc.roi_y + ly;
+    int idx = y * pc.width + x;
+
+    vec4 l = in_low[idx];
+    vec4 h = in_high[idx];
+    float rr = pf_clamp(l.x + h.x, 0.0, 1.0);
+    float rg = pf_clamp(l.y + h.y, 0.0, 1.0);
+    float rb = pf_clamp(l.z + h.z, 0.0, 1.0);
+    float inv_op = 1.0 - pc.opacity;
+    out_image[idx] = vec4(
+        pf_clamp(l.x * inv_op + rr * pc.opacity, 0.0, 1.0),
+        pf_clamp(l.y * inv_op + rg * pc.opacity, 0.0, 1.0),
+        pf_clamp(l.z * inv_op + rb * pc.opacity, 0.0, 1.0),
+        l.w);
+}

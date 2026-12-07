@@ -1,0 +1,54 @@
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer InLowBuf { vec4 in_low[]; };
+layout(std430, set = 0, binding = 1) readonly buffer InHighBuf { vec4 in_high[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer OutLowBuf { vec4 out_low[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer OutHighBuf { vec4 out_high[]; };
+
+layout(push_constant) uniform PC {
+    int width;
+    int roi_x;
+    int roi_y;
+    int roi_w;
+    int roi_h;
+    float strength;
+    float micro_contrast;
+    float halo_k;
+} pc;
+
+float pf_clamp(float x, float lo, float hi) {
+    return min(max(x, lo), hi);
+}
+
+float pf_luma(float r, float g, float b) {
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+void main() {
+    int lx = int(gl_GlobalInvocationID.x);
+    int ly = int(gl_GlobalInvocationID.y);
+    if (lx >= pc.roi_w || ly >= pc.roi_h) return;
+    int x = pc.roi_x + lx;
+    int y = pc.roi_y + ly;
+    int idx = y * pc.width + x;
+
+    vec4 h = in_high[idx];
+    float h_mag = sqrt(h.x * h.x + h.y * h.y + h.z * h.z);
+    float knee = 1.0 / (1.0 + h_mag * pc.halo_k);
+    float gain = max(0.0, 1.0 + pc.strength * knee);
+    out_high[idx] = vec4(h.x * gain, h.y * gain, h.z * gain, h.w);
+
+    vec4 l = in_low[idx];
+    float lum = pf_luma(l.x, l.y, l.z);
+    float lc = pf_clamp(lum, 0.0, 1.0);
+    float mid = 4.0 * lc * (1.0 - lc);
+    float s_curve = (lum - 0.5) * mid * pc.micro_contrast * 0.25;
+    float chroma = pc.micro_contrast * 0.08 * mid;
+    out_low[idx] = vec4(
+        pf_clamp(l.x + s_curve + (l.x - lum) * chroma, 0.0, 1.0),
+        pf_clamp(l.y + s_curve + (l.y - lum) * chroma, 0.0, 1.0),
+        pf_clamp(l.z + s_curve + (l.z - lum) * chroma, 0.0, 1.0),
+        l.w);
+}

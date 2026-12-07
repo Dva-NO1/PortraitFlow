@@ -23,7 +23,7 @@ namespace {
 using namespace portraitflow;
 
 struct BenchConfig {
-    std::string backend = "both";  // cpu | opencl | both
+    std::string backend = "all";  // cpu | opencl | vulkan | both | all
     int32_t preview_w = 1920;
     int32_t preview_h = 1280;
     int32_t full_w = 7008;
@@ -39,7 +39,7 @@ void print_usage(const char* prog) {
     std::cout
         << "Usage: " << prog << " [options]\n"
         << "Options:\n"
-        << "  --backend cpu|opencl|both   Compute backends to benchmark (default: both)\n"
+        << "  --backend cpu|opencl|vulkan|all   Compute backends to benchmark (default: all; 'both'=cpu+opencl)\n"
         << "  --preview-w <int>           Preview width (default: 1920)\n"
         << "  --preview-h <int>           Preview height (default: 1280)\n"
         << "  --full-w <int>              Full-resolution width (default: 7008)\n"
@@ -72,7 +72,8 @@ bool parse_args(int argc, char** argv, BenchConfig& cfg, bool& show_help) {
         } else if (arg == "--backend") {
             if (i + 1 >= argc) return false;
             cfg.backend = argv[++i];
-            if (cfg.backend != "cpu" && cfg.backend != "opencl" && cfg.backend != "both") {
+            if (cfg.backend != "cpu" && cfg.backend != "opencl" && cfg.backend != "vulkan" &&
+                cfg.backend != "both" && cfg.backend != "all") {
                 std::cerr << "Invalid --backend value: " << cfg.backend << "\n";
                 return false;
             }
@@ -641,11 +642,15 @@ int main(int argc, char** argv) {
     auto opencl_backend = create_opencl_backend();
     auto vulkan_backend = create_vulkan_backend();
 
+    const bool want_cpu = (cfg.backend == "cpu" || cfg.backend == "both" || cfg.backend == "all");
+    const bool want_opencl = (cfg.backend == "opencl" || cfg.backend == "both" || cfg.backend == "all");
+    const bool want_vulkan = (cfg.backend == "vulkan" || cfg.backend == "all");
+
     std::vector<ComputeBackend*> active_backends;
-    if (cfg.backend == "cpu" || cfg.backend == "both") {
+    if (want_cpu) {
         active_backends.push_back(cpu_backend.get());
     }
-    if (cfg.backend == "opencl" || cfg.backend == "both") {
+    if (want_opencl) {
         if (opencl_backend && opencl_backend->is_available()) {
             active_backends.push_back(opencl_backend.get());
         } else if (cfg.backend == "opencl") {
@@ -653,6 +658,19 @@ int main(int argc, char** argv) {
                       << (opencl_backend ? opencl_backend->unavailability_reason() : "null") << "\n";
             return 1;
         }
+    }
+    if (want_vulkan) {
+        if (vulkan_backend && vulkan_backend->is_available()) {
+            active_backends.push_back(vulkan_backend.get());
+        } else if (cfg.backend == "vulkan") {
+            std::cerr << "Vulkan backend requested but unavailable: "
+                      << (vulkan_backend ? vulkan_backend->unavailability_reason() : "null") << "\n";
+            return 1;
+        }
+    }
+    if (active_backends.empty()) {
+        std::cerr << "No active compute backends available to benchmark.\n";
+        return 1;
     }
 
     // One-time synthetic input preparation (measured and reported separately from compute).
@@ -761,8 +779,10 @@ int main(int argc, char** argv) {
                ? ("Available — " + opencl_backend->device_info())
                : ("Unavailable — " + (opencl_backend ? opencl_backend->unavailability_reason() : "not created")))
        << " |\n"
-       << "| Vulkan Backend | Unavailable — "
-       << (vulkan_backend ? vulkan_backend->unavailability_reason() : "missing Vulkan SDK headers / glslc")
+       << "| Vulkan Backend | "
+       << ((vulkan_backend && vulkan_backend->is_available())
+               ? ("Available — " + vulkan_backend->device_info())
+               : ("Unavailable — " + (vulkan_backend ? vulkan_backend->unavailability_reason() : "not created")))
        << " |\n"
        << "| Preview Tier | " << cfg.preview_w << "x" << cfg.preview_h << " (" << fmt_num(preview_mp, 2)
        << " MP) |\n"
@@ -797,7 +817,7 @@ int main(int argc, char** argv) {
            << d2h_str << " |\n";
     }
 
-    // Report measured one-time GPU source H2D upload times transparently if OpenCL ran.
+    // Report measured one-time GPU source H2D upload times transparently if any GPU backend ran.
     bool printed_upload_note = false;
     for (const auto& r : tier_results) {
         if (r.ok && r.source_upload_ms >= 0.0) {
@@ -808,7 +828,7 @@ int main(int argc, char** argv) {
             } else {
                 md << "; ";
             }
-            md << r.tier_label << " = " << fmt_ms(r.source_upload_ms) << " ms";
+            md << r.backend_name << " " << r.tier_label << " = " << fmt_ms(r.source_upload_ms) << " ms";
         }
     }
     if (printed_upload_note) {
@@ -867,7 +887,8 @@ int main(int argc, char** argv) {
 
     md << "## Table 5 — P0 Critical Path Segmented Breakdown (3-Effect Shared Pipeline)\n\n"
        << "*Split into wall-clock phases (`Total = H2D + Compute + Composite + Sync Wait + D2H + Graph Overhead`); "
-       << "`GPU Kernel HW` reports hardware device kernel time measured via OpenCL event profiling (`clGetEventProfilingInfo`).*\n\n"
+       << "`GPU Kernel HW` reports hardware device kernel time measured via GPU device profiling "
+       << "(OpenCL `clGetEventProfilingInfo` / Vulkan `VkQueryPool` timestamps).*\n\n"
        << "| Backend | Scenario | Total (ms) | H2D (ms) | Compute (ms) | Composite (ms) | Sync Wait (ms) | D2H (ms) | Overhead (ms) | GPU Kernel HW (ms) |\n"
        << "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n";
     for (const auto& p : phase_rows) {

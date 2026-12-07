@@ -1,0 +1,48 @@
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer SrcBuf { vec4 src[]; };
+layout(std430, set = 0, binding = 1) readonly buffer TmpBuf { vec4 tmp[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer OutLowBuf { vec4 out_low[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer OutHighBuf { vec4 out_high[]; };
+layout(std430, set = 0, binding = 4) readonly buffer WeightsBuf { float weights[]; };
+
+layout(push_constant) uniform PC {
+    int width;
+    int height;
+    int radius;
+    int roi_x;
+    int roi_y;
+    int roi_w;
+    int roi_h;
+} pc;
+
+int pf_clampi(int x, int lo, int hi) {
+    return x < lo ? lo : (x > hi ? hi : x);
+}
+
+void main() {
+    int lx = int(gl_GlobalInvocationID.x);
+    int ly = int(gl_GlobalInvocationID.y);
+    if (lx >= pc.roi_w || ly >= pc.roi_h) return;
+    int x = pc.roi_x + lx;
+    int y = pc.roi_y + ly;
+
+    float br = 0.0;
+    float bg = 0.0;
+    float bb = 0.0;
+    for (int k = -pc.radius; k <= pc.radius; ++k) {
+        int sy = pf_clampi(y + k, 0, pc.height - 1);
+        float wk = weights[k + pc.radius];
+        vec4 p = tmp[sy * pc.width + x];
+        br += p.x * wk;
+        bg += p.y * wk;
+        bb += p.z * wk;
+    }
+
+    int idx = y * pc.width + x;
+    vec4 s = src[idx];
+    out_low[idx] = vec4(br, bg, bb, s.w);
+    out_high[idx] = vec4(s.x - br, s.y - bg, s.z - bb, s.w);
+}

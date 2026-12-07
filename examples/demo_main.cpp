@@ -17,7 +17,7 @@ namespace {
 using namespace portraitflow;
 
 struct DemoConfig {
-    std::string backend = "auto";  // auto | cpu | opencl
+    std::string backend = "auto";  // auto | cpu | opencl | vulkan
     int32_t tile_size = 256;
     std::string out_ppm;
 };
@@ -26,10 +26,10 @@ void print_usage(const char* prog) {
     std::cout
         << "Usage: " << prog << " [options]\n"
         << "Options:\n"
-        << "  --backend auto|cpu|opencl   Select compute backend (default: auto)\n"
-        << "  --tile-size <int>           Tile size in pixels, 0=full-frame (default: 256)\n"
-        << "  --out-ppm <path>            Optionally write final rendered image as binary PPM\n"
-        << "  -h, --help                  Show this help message\n";
+        << "  --backend auto|cpu|opencl|vulkan   Select compute backend (default: auto)\n"
+        << "  --tile-size <int>                  Tile size in pixels, 0=full-frame (default: 256)\n"
+        << "  --out-ppm <path>                   Optionally write final rendered image as binary PPM\n"
+        << "  -h, --help                         Show this help message\n";
 }
 
 bool parse_args(int argc, char** argv, DemoConfig& cfg, bool& show_help) {
@@ -42,7 +42,8 @@ bool parse_args(int argc, char** argv, DemoConfig& cfg, bool& show_help) {
         } else if (arg == "--backend") {
             if (i + 1 >= argc) return false;
             cfg.backend = argv[++i];
-            if (cfg.backend != "auto" && cfg.backend != "cpu" && cfg.backend != "opencl") {
+            if (cfg.backend != "auto" && cfg.backend != "cpu" &&
+                cfg.backend != "opencl" && cfg.backend != "vulkan") {
                 std::cerr << "Invalid --backend value: " << cfg.backend << "\n";
                 return false;
             }
@@ -126,19 +127,36 @@ int main(int argc, char** argv) {
                       : (opencl ? opencl->unavailability_reason() : "null"))
               << ")\n";
     std::cout << "  Vulkan : " << ((vulkan && vulkan->is_available()) ? "Available" : "Unavailable")
-              << " (" << (vulkan ? vulkan->unavailability_reason() : "null") << ")\n";
+              << " ("
+              << ((vulkan && vulkan->is_available())
+                      ? vulkan->device_info()
+                      : (vulkan ? vulkan->unavailability_reason() : "null"))
+              << ")\n";
 
     ComputeBackend* backend = cpu.get();
-    if (cfg.backend == "opencl") {
+    if (cfg.backend == "vulkan") {
+        if (!vulkan || !vulkan->is_available()) {
+            std::cerr << "Error: --backend vulkan requested, but Vulkan is unavailable"
+                      << (vulkan ? (": " + vulkan->unavailability_reason()) : "") << "\n";
+            return 1;
+        }
+        backend = vulkan.get();
+    } else if (cfg.backend == "opencl") {
         if (!opencl || !opencl->is_available()) {
-            std::cerr << "Error: --backend opencl requested, but OpenCL is unavailable.\n";
+            std::cerr << "Error: --backend opencl requested, but OpenCL is unavailable"
+                      << (opencl ? (": " + opencl->unavailability_reason()) : "") << "\n";
             return 1;
         }
         backend = opencl.get();
-    } else if (cfg.backend == "auto" && opencl && opencl->is_available()) {
-        backend = opencl.get();
+    } else if (cfg.backend == "auto") {
+        if (vulkan && vulkan->is_available()) {
+            backend = vulkan.get();
+        } else if (opencl && opencl->is_available()) {
+            backend = opencl.get();
+        }
     }
-    std::cout << "  Active : " << backend->name() << " (tile_size=" << cfg.tile_size << ")\n";
+    std::cout << "  Active : " << backend->name() << " (" << backend->device_info()
+              << ", tile_size=" << cfg.tile_size << ")\n";
 
     // 2. Create synthetic portrait (1024x682) and record original pixel hash.
     constexpr int32_t kWidth = 1024;

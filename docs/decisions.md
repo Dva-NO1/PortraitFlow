@@ -87,3 +87,16 @@
 
 4. **L1/L2/L3 多级缓存（Spec 4.3 依赖版本化）与优先级抢占调度器**
    - **决策**：上游曝光（`Brightening`）与几何形变通过 `invalidate_upstream_dependency` 递增 `upstream_revision` 并清空对应 L2 分析缓存，同时 L3 slot 记录最新修订号主动拒绝过期读写（`l3_stale_rejects`），而下游美颜调整（磨皮/质感/水润/肤色/美白/红润）完整保留 L1 与 L2；`AsyncTaskScheduler` 对 `InteractivePreview > Thumbnail > BatchExport` 实施严格优先级队列 + `supersede_key` 拖拽覆盖取消。
+
+---
+
+## Stage P4 决策（2026-12-07）
+
+1. **Halide 22.1.0 评估结论：明确不接入 Halide 运行时或 AOT 后端**
+   - **实测依据**：选用重型空间邻域算子 `SkinSmoothing`（`5x5` 双边滤波 + 高频瑕疵抑制）在会话临时目录进行同口径 AOT 对比：
+     - CPU 上 Halide AVX-512（`11.38 ms` @ 1920x1280 / `93.71 ms` @ 33MP）虽比标量 C++ CPU 快 `8.2x–10.8x`；
+     - 但在引擎实际主用的 GPU 后端上，**PortraitFlow 原生 Vulkan (`0.588 ms` / `9.10 ms`) 与原生 OpenCL (`0.893 ms` / `14.57 ms`) 全部快于 Halide OpenCL (`1.080 ms` / `19.58 ms`) 与 Halide Vulkan (`2.345 ms` / `8577.6 ms`)**，且 Halide Vulkan 出现严重的 33MP 与 D2H（`1956 ms` / `12921 ms`）性能悬崖。
+   - **决策理由**：遵循 `ENGINE-SPEC.md` P4「按需评估、不强制更换后端」准则，保留原生 CPU / OpenCL / Vulkan 三后端统一架构，不引入 Halide 二进制与 LLVM/CRT ABI 依赖，仅在 [p4-halide-evaluation.md](p4-halide-evaluation.md) 记录 CPU 块内平面化 SIMD 优化思路供未来纯 CPU 场景按需参考。
+
+2. **全独立洁净构建验收边界**
+   - **决策**：在最终交接前对仓库执行全源码私人路径审计，并在完全隔离的全新克隆目录从零运行 `FetchContent` 拉取、构建、`28` 项 CTest、`portraitflow_demo`、`portraitflow_batch` 与 PE DLL 导入检查（完整记录于 [clean-build-verification.md](clean-build-verification.md)）；将缺乏外部工程源码与真实照片样片的两项（「宿主应用集成」与「实拍样片画质对比验收」）在 README 诚实列为「待外部条件」。

@@ -85,9 +85,11 @@ PortraitFlow/
 ├── bench/                             # 按 ENGINE-SPEC 5.1 口径的 CLI 基准程序（Table 1–7）
 ├── examples/                          # demo_main 交互演示 CLI + batch_main 批量与并发抢占 CLI
 └── docs/
-    ├── benchmark-results.md           # 本机真实基准测试输出报告（含 P0 分段关键路径表）
+    ├── benchmark-results.md           # 本机真实基准测试输出报告（Table 1–7）
     ├── p0-bottleneck-analysis.md      # P0 关键路径分段计时与瓶颈定位报告
-    └── decisions.md                   # 自主工程决策记录
+    ├── p4-halide-evaluation.md        # P4 Halide 同口径评估与不接入决策报告
+    ├── clean-build-verification.md    # P4 洁净克隆可复现构建验证记录
+    └── decisions.md                   # P0–P4 自主工程决策汇总
 ```
 
 ---
@@ -195,7 +197,7 @@ P3 优化与实测亮点（预览 `1920x1280` / 33MP 导出 / 批量队列）：
 | **P1.5** | 无缝图块化（Tiling）与 Halo 传播 | **已完成** | 逆拓扑序反推各节点 Halo，支持任意块尺寸（单测覆盖 `0/64/97/128`）零接缝与局部 ROI 精确一致。 |
 | **P1.5** | 内存池与显存池资源管理 | **已完成** | `HostBufferPool` 与 `OpenCLBufferPool` 按桶复用，单测验证池命中率、峰值受控及 GPU 零中间读回。 |
 | **P1.5** | 三项示例算子与频率分解共享 | **已完成** | 高低频磨皮、质感、水润三项算子接入统一 DAG 并真实共享 `FrequencySplitNode`；支持 0–15 项扩展性模拟基准。 |
-| **P1.5** | 算子融合（Operator Fusion） | **已完成** | 通过 `ExecuteOptions::enable_fusion` 自动将连续无蒙版频率算子链（含可选 `FrequencyMerge`）及连续色彩算子链折叠为单 Kernel Dispatch（CPU / OpenCL / Vulkan 全支持并验证一致性 `< 5e-4`，GPU 驻留实测最高提速 **3.33x**）。 |
+| **P1.5** | 算子融合（Operator Fusion） | **已完成** | 通过 `ExecuteOptions::enable_fusion` 自动将连续无蒙版频率算子链（含可选 `FrequencyMerge`）及连续色彩算子链折叠为单 Kernel Dispatch（CPU / OpenCL / Vulkan 全支持并验证一致性 `< 5e-4`，P3 基准 OpenCL 驻留 **2.99x**、Vulkan 驻留 **2.91x**）。 |
 | **P2** | 剩余人像精修算子迁移（纹理 4 / 色彩 4 / 几何形变 3） | **已完成** | 已补全色彩组（肤色/美白/红润/提亮 + 严格选区蒙版端口）与几何组（Wendland C2 + Catmull-Rom 双三次形变内核 + 瘦脸/五官/美体 + 关键点端口编码），CPU / OpenCL / Vulkan 三端通过单调性、零接缝分块、增量重算与数值一致性单测。 |
 | **P2** | 基础数据准备层（图像编解码 / LibRaw RAW / CNN 人脸检测与语义蒙版） | **已完成** | 支持 JPEG/PNG/BMP/TGA/PPM/TIFF 读写，静态集成 `LibRaw 0.22.3` 解码 16-bit RAW/DNG（含 DNG 单测验证），静态集成 `libfacedetection` CNN 实现真实人脸检测 + 5 关键点 + 语义蒙版生成（`FaceAnalysisNode`）。 |
 | **P3** | 非破坏性 JSON 会话持久化 | **已完成** | 基于 `nlohmann/json` 实现完整会话参数、开关、显式关键点与色彩空间双向无损往返，`load_session_json` 重算逐像素一致（`max_abs_diff == 0.0f`）。 |
@@ -203,13 +205,17 @@ P3 优化与实测亮点（预览 `1920x1280` / 33MP 导出 / 批量队列）：
 | **P3** | 多级缓存（L1/L2/L3）与 Spec 4.3 失效策略 | **已完成** | L1 解码、L2 人脸/蒙版与 L3 渲染结果均按分辨率/色彩空间/依赖版本严格隔离，上游曝光/形变自动失效 L2 并拒绝过期 L3（单测验证零误复用与有界 LRU 淘汰）。 |
 | **P3** | 优先级异步调度、批量 CLI 与池化读回优化 | **已完成** | `AsyncTaskScheduler` 支持 `InteractivePreview > Thumbnail > BatchExport` 严格抢占与拖拽取消；`BatchProcessor` + `portraitflow_batch.exe` 实现 L1/L2 后台预加载且不阻塞交互预览；`HostBufferPool::ensure_host_backing` 将 33MP 读回分配开销压至 `<= 1.6 ms`。 |
 | **P3** | 上层宿主直显画布纹理交换 | **部分完成（引擎侧就绪）** | 引擎已提供零中间读回（`ensure_host_output=false`）及 OpenCL/Vulkan 设备句柄；与朋友宿主 UI（Qt/OpenGL/Vulkan Surface）的零拷贝交换接口因缺宿主源码归入「待外部条件」。 |
-| **P4** | Halide 按需评估与干净环境可复现构建终验 | **未完成** | 按文档口径保留在 P4 进行实测评估与干净克隆复现验证（仅实测显著优于现有后端才接入）。 |
+| **P4** | Halide 按需评估（选代表算子同口径实测） | **已完成（不接入）** | 选用 `SkinSmoothing` 在隔离环境完成 Halide 22.1.0 CPU/OpenCL/Vulkan AOT 实测：虽 Halide AVX-512 CPU 快于标量 C++ CPU（`11.38 vs 93.48 ms`），但原生 Vulkan（`0.588 ms`）与 OpenCL（`0.893 ms`）全面快于 Halide OpenCL（`1.080 ms`）及 Halide Vulkan（`2.345 ms`，33MP D2H 退化至 `12921 ms`）。依文档「不强制更换后端」原则明确不接入，完整数据见 [docs/p4-halide-evaluation.md](docs/p4-halide-evaluation.md)。 |
+| **P4** | 洁净目录独立克隆复现构建验收 | **已完成** | 在全新克隆目录按本 README 命令执行零预装拉取与构建：Configure `55.68 s`、Build `12.59 s`、`CTest 28/28` PASS（`2.72 s`）、无私有路径/无额外 DLL 依赖，详情见 [docs/clean-build-verification.md](docs/clean-build-verification.md)。 |
 
-> **待外部条件说明（诚实边界）**：「在朋友现有宿主软件上做集成」及「拿真实人像样片对照原算法做画质主观验收」依赖外部工程源码接口与实拍样片（需提供宿主工程集成接口定义、测试 RAW/JPEG 样片集及原算法预期对比基准），本仓库内已完成与 UI 解耦的独立引擎与合成图/DNG 自动化验收。
+> **待外部条件说明（诚实边界）**：
+> - **朋友现有软件宿主集成**（P3 零拷贝画布呈现）：引擎已实现 UI 完全解耦与设备驻留，实际嵌入式接入需对方提供 **宿主工程源码或插件/渲染接口定义（Qt Widget/Quick / OpenGL / Vulkan Swapchain 句柄传递规范）**。
+> - **真实照片画质回归与主观验收**：当前全部自动化验证与基准基于程序生成合成人像图与合成 16-bit Bayer DNG；实际人像美颜肤质、边缘保真与色彩偏好的主观/PSNR-SSIM 回归需对方提供 **真实人像测试样片集（RAW/JPEG）及原算法预期对比输出**。
 
 ---
 
-## 5. 后续开发路线
+## 5. 后续与外部交接建议
 
-1. **推进 P4 Halide 评估与洁净复现验收（下一阶段）**：使用单个代表性算子评估 Halide 与现有 CPU/OpenCL/Vulkan 同口径性能对比（决定是否接入并写入 `docs/`），并执行全空白目录 `git clone` 独立构建验证。
-2. **外部集成与画质终验（待外部条件）**：接入好友宿主应用渲染画布（零回读纹理交换），并使用好友提供的实拍样片对磨皮/肤色/形变参数做视觉画质回归校准。
+1. **直接拉取可用**：克隆本仓库后按第 2 节命令即可在 Windows（MSVC 或 LLVM-MinGW + Ninja）一键拉取全部依赖并构建运行，无需额外环境配置。
+2. **接入宿主软件（待外部条件）**：将宿主渲染纹理/设备队列与 `PortraitSession::render_preview(..., ensure_host=false)` 对接，即可完全消除预览档 D2H 开销（从 `~9.5 ms` 降至 `~2.9 ms` GPU-Only）。
+3. **CPU 极致优化可选方向**：如后续需兼顾无独显老旧机器，可按 [docs/p4-halide-evaluation.md](docs/p4-halide-evaluation.md) 评估结论在 `cpu_backend.cpp` 内将 `SkinSmoothing` 改为分块内局部平面化 + SIMD（纯标准 C++，无需引入 Halide 依赖）。

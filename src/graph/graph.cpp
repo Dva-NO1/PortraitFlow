@@ -1,4 +1,5 @@
 #include "portraitflow/graph.hpp"
+#include "graph/hybrid_executor.hpp"
 #include "portraitflow/operators.hpp"
 
 #include <algorithm>
@@ -281,8 +282,7 @@ void ComputeGraph::propagate_dirty(NodeId start_node) {
         dirty_nodes_.insert(curr);
         auto cache_it = cache_.find(curr);
         if (cache_it != cache_.end()) {
-            cache_it->second.outputs.clear();
-            cache_it->second.valid = false;
+            cache_it->second.reset();
         }
 
         auto out_it = outgoing_.find(curr);
@@ -328,8 +328,7 @@ void ComputeGraph::invalidate_all() {
         dirty_nodes_.insert(kv.first);
     }
     for (auto& kv : cache_) {
-        kv.second.outputs.clear();
-        kv.second.valid = false;
+        kv.second.reset();
     }
 }
 
@@ -530,6 +529,7 @@ ConstImagePtr ComputeGraph::execute(NodeId output_node,
         }
         auto cache_it = cache_.find(id);
         if (cache_it == cache_.end() || !cache_it->second.valid ||
+            (cache_it->second.is_hybrid && cache_it->second.outputs.empty()) ||
             cache_it->second.backend_type != backend.type() ||
             std::fabs(cache_it->second.resolution_scale - opts.resolution_scale) > 1e-6f) {
             return false;
@@ -646,8 +646,7 @@ ConstImagePtr ComputeGraph::execute(NodeId output_node,
         for (size_t k = start_idx; k <= end_idx; ++k) {
             auto c_it = cache_.find(order[k]);
             if (c_it != cache_.end()) {
-                c_it->second.outputs.clear();
-                c_it->second.valid = false;
+                c_it->second.reset();
             }
         }
     };
@@ -905,8 +904,7 @@ ConstImagePtr ComputeGraph::execute(NodeId output_node,
 
         auto cache_it = cache_.find(id);
         if (cache_it != cache_.end()) {
-            cache_it->second.outputs.clear();
-            cache_it->second.valid = false;
+            cache_it->second.reset();
         }
 
         std::unordered_map<std::string, ConstImagePtr> outputs;
@@ -994,6 +992,8 @@ ConstImagePtr ComputeGraph::execute(NodeId output_node,
     stats.host_memory = host_pool.stats();
     stats.device_memory = backend.device_memory_stats();
     stats.transfers = backend.transfer_stats();
+
+    HybridExecutor::observe_single_execution(*this, order, backend, opts, stats);
 
     if (out_stats != nullptr) {
         *out_stats = std::move(stats);

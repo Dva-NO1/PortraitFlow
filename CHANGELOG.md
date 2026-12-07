@@ -9,6 +9,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-07
+
+### Added
+- **Three-Mode Execution (`CPU`, `GPU`, `HYBRID`, default `AUTO`) Across Engine, C11 ABI, C++17 RAII, and CLIs**:
+  - **Core C++ DAG & Session** (`include/portraitflow/types.hpp`, `include/portraitflow/graph.hpp`, `include/portraitflow/pipeline.hpp`, `src/graph/graph.cpp`, `src/graph/pipeline.cpp`, `src/graph/hybrid_executor.{hpp,cpp}`): Added `ExecutionMode` (`Auto`, `CPU`, `GPU`, `Hybrid`), `execution_mode_name`, `HybridStats` (`ExecutionStats::hybrid`), `ExecuteOptions::execution_mode` & `hybrid_min_benefit_ms`, `ComputeGraph::execute_hybrid`, and `PortraitSession::render_export_with_mode` / `render_roi_with_mode` / `render_preview_with_mode`. Default `Auto` preserves v1.0.1 single-device routing unchanged, while explicit `GPU` throws/returns unavailable when no GPU backend is present.
+  - **Pure-C11 Stable ABI** (`include/portraitflow/c_api.h`, `src/c_api/portraitflow_c_api.cpp`): Added `pf_execution_mode_t` (`PF_EXECUTION_MODE_AUTO=0`, `CPU=1`, `GPU=2`, `HYBRID=3`), `pf_execution_mode_name`, tail-appended `execution_mode` and `hybrid_min_benefit_ms` to `pf_context_options_t` and `pf_process_options_t` (with lazy GPU probing on per-call `PF_BACKEND_AUTO` overrides and `PF_STATUS_BACKEND_UNAVAILABLE` guard for unavailable `PF_EXECUTION_MODE_GPU`), and added `pf_hybrid_stats_t`, `pf_hybrid_stats_init`, and `pf_context_last_hybrid_stats` (expanding exported `PF_API` entry points from 27 to 30).
+  - **Header-Only C++17 RAII Wrapper** (`include/portraitflow/embed.hpp`): Added `embed::ExecutionMode` (`Auto`, `Cpu`, `Gpu`, `Hybrid`), `embed::execution_mode_name`, `embed::HybridStats`, `execution_mode` & `hybrid_min_benefit_ms` on `ContextOptions` & `ProcessOptions`, and `Context::last_hybrid_stats()`.
+  - **CLI Mode Controls** (`examples/demo_main.cpp`, `examples/batch_main.cpp`, `bench/benchmark_main.cpp`): Added `--mode auto|cpu|gpu|hybrid` and `--hybrid-threshold <float_ms>` across demo, batch, and benchmark CLIs (preserving existing defaults when omitted), plus `portraitflow_bench --hybrid-benchmark <markdown-path>`.
+- **Cost-Aware Dynamic Tile Scheduler & Adaptive Cost Model** (`src/graph/hybrid_executor.{hpp,cpp}`, `include/portraitflow/graph.hpp`):
+  - Implemented `HybridExecutor` dynamic atomic work queue at `TileScheduler` granularity with adaptive contiguous same-row GPU row-batching, concurrent CPU tile stealing (`CpuBackend` with 32 px sub-tiling), and **Straggler Tail-Guard** (preventing the CPU worker from pulling additional tiles when predicted CPU tile latency exceeds remaining GPU queue duration — no static percentage splits).
+  - Implemented **Measured Operator Profile Seed + Runtime EMA Calibration** (`HybridCostModel`, instance-owned on `ComputeGraph` with zero mutable globals, seeded from `docs/benchmark-results.md` priors and updated via `observe_execution` / `observe_tile_rate`).
+  - Enforced the `1.5 ms` default net-benefit gate (`ExecuteOptions::kDefaultHybridMinBenefitMs = 1.5f`; `0.0f` = default `1.5 ms`, `< 0.0f` = forced `0.0 ms` barrier, `> 0.0f` = custom threshold via `resolve_hybrid_threshold_ms`) and the `ensure_host_output = false` single-GPU device-resident rule, automatically falling back to the fastest single device (`used_fallback`, `fallback_reason`) when splitting yields negative or sub-threshold gain.
+- **Zero-Seam Cross-Device Tiling & Dual-Residency Incremental Cache Reconciliation**:
+  - Extended reverse-topological `halo_radius` / `halo_radius_for_size` propagation and Case A/B operator fusion (`enable_fusion`) to hybrid spatial stages.
+  - Added per-node dual-residency tracking in `ComputeGraph::CacheEntry` (`is_hybrid`, `hybrid_gpu_backend_type`, `cpu_outputs`, `gpu_outputs`, `cpu_rects`, `gpu_rects`, `host_valid_roi`, `gpu_valid_roi`, `reset()`), coalesced 2D rect boundary synchronization (`coalesce_2d_rects` + pooled `ensure_host` / `ensure_host_region`), and upstream `execution_count()` preservation across dirty-propagation and mode switches.
+- **Tests, Standalone Consumer Example & Benchmark Report**:
+  - Added `tests/test_hybrid_execution.cpp` (4 unit tests: `hybrid/three_mode_output_parity`, `hybrid/zero_seam_cross_device_tiling`, `hybrid/dirty_propagation_and_cache_reuse`, `hybrid/threshold_fallback_and_cost_model`), bringing `portraitflow_tests` (`PortraitFlowUnitTests`) to `32/32`.
+  - Extended `tests/test_embed_api.cpp` with 3 tests (`v101_abi_backward_compatibility`, `execution_modes_and_parity`, `hybrid_auto_fallback_and_concurrent_split`), bringing `portraitflow_embed_tests` (`PortraitFlowEmbedTests`) to `10/10`.
+  - Added standalone external CMake consumer example (`examples/hybrid-host/CMakeLists.txt`, `examples/hybrid-host/main.cpp`) using `find_package(PortraitFlow 1.1 CONFIG REQUIRED)` and `PortraitFlow::portraitflow`.
+  - Generated measured three-mode benchmark report [`docs/v1.1.0-hybrid-benchmark.md`](docs/v1.1.0-hybrid-benchmark.md) via `portraitflow_bench --hybrid-benchmark`.
+
+### Changed
+- **Version & Packaging (`CMakeLists.txt`, `include/portraitflow/export.h`)**: Bumped project version from `1.0.1` to `1.1.0` (`PORTRAITFLOW_VERSION_MINOR=1`, `PORTRAITFLOW_VERSION_PATCH=0`, `PORTRAITFLOW_VERSION_STRING="1.1.0"`), wired `src/graph/hybrid_executor.cpp` into `PORTRAITFLOW_CORE_SOURCES` and `tests/test_hybrid_execution.cpp` into `portraitflow_tests`, while preserving `SOVERSION 1` and `SameMajorVersion` CMake package compatibility (`find_package(PortraitFlow 1.0)` continues to resolve).
+- **Backward-Compatible ABI Preservation**: Kept `PORTRAITFLOW_ABI_VERSION=1U` and `pf_process_stats_t` (32 bytes) unchanged; `pf_context_create` and `pf_context_process` accept pre-v1.1.0 truncated `struct_size` values in `[offsetof(..., execution_mode), sizeof(...)]`, applying `PF_EXECUTION_MODE_AUTO` and `0.0f` defaults to omitted tail fields.
+- **Documentation (`README.md`, `EMBEDDING.md`)**: Updated integration docs, directory layout, CLI mode flags, hybrid decision guidelines, and measured benchmark summaries for `v1.1.0`.
+
 ## [1.0.1] - 2026-12-07
 
 ### Added

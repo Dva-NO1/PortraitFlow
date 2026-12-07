@@ -25,6 +25,23 @@ inline const char* backend_type_name(BackendType type) {
     return "Unknown";
 }
 
+enum class ExecutionMode {
+    Auto = 0,
+    CPU = 1,
+    GPU = 2,
+    Hybrid = 3
+};
+
+inline const char* execution_mode_name(ExecutionMode m) {
+    switch (m) {
+        case ExecutionMode::Auto: return "Auto";
+        case ExecutionMode::CPU: return "CPU";
+        case ExecutionMode::GPU: return "GPU";
+        case ExecutionMode::Hybrid: return "Hybrid";
+    }
+    return "Unknown";
+}
+
 enum class PixelFormat {
     RGBA32F = 0
 };
@@ -195,6 +212,24 @@ struct PhaseTimingStats {
     bool has_gpu_kernel_timing = false;
 };
 
+struct HybridStats {
+    ExecutionMode requested_mode = ExecutionMode::Auto;
+    ExecutionMode effective_mode = ExecutionMode::Auto;
+    bool used_fallback = false;
+    std::string fallback_reason;
+    uint32_t total_tiles = 0;
+    uint32_t cpu_tiles = 0;
+    uint32_t gpu_tiles = 0;
+    uint32_t work_queue_pops = 0;
+    double predicted_single_ms = 0.0;
+    double predicted_hybrid_ms = 0.0;
+    double predicted_benefit_ms = 0.0;
+    double threshold_ms = 0.0;
+    double cpu_worker_ms = 0.0;
+    double gpu_worker_ms = 0.0;
+    double coord_sync_ms = 0.0;
+};
+
 struct ExecutionStats {
     double total_ms = 0.0;
     uint32_t nodes_total = 0;
@@ -209,6 +244,7 @@ struct ExecutionStats {
     MemoryStats device_memory;
     TransferStats transfers;
     PhaseTimingStats phases;
+    HybridStats hybrid;
 };
 
 }  // namespace portraitflow

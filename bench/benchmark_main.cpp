@@ -8,10 +8,14 @@
 #include "portraitflow/operators.hpp"
 #include "portraitflow/pipeline.hpp"
 #include "portraitflow/scheduler.hpp"
+#include "portraitflow/tiling.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -23,12 +27,31 @@
 #include <thread>
 #include <vector>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#include <intrin.h>
+#elif defined(__x86_64__) || defined(__i386__)
+#include <cpuid.h>
+#endif
+
 namespace {
 
 using namespace portraitflow;
 
 struct BenchConfig {
     std::string backend = "all";  // cpu | opencl | vulkan | both | all
+    std::string mode = "auto";    // auto | cpu | gpu | hybrid
+    float hybrid_threshold_ms = 0.0f;
+    std::string hybrid_benchmark_path;
     int32_t preview_w = 1920;
     int32_t preview_h = 1280;
     int32_t full_w = 7008;
@@ -44,17 +67,27 @@ void print_usage(const char* prog) {
     std::cout
         << "Usage: " << prog << " [options]\n"
         << "Options:\n"
-        << "  --backend cpu|opencl|vulkan|all   Compute backends to benchmark (default: all; 'both'=cpu+opencl)\n"
-        << "  --preview-w <int>           Preview width (default: 1920)\n"
-        << "  --preview-h <int>           Preview height (default: 1280)\n"
-        << "  --full-w <int>              Full-resolution width (default: 7008)\n"
-        << "  --full-h <int>              Full-resolution height (default: 4672)\n"
-        << "  --roi-w <int>               100% ROI width (default: 1280)\n"
-        << "  --roi-h <int>               100% ROI height (default: 720)\n"
-        << "  --tile-size <int>           Tile size in pixels, 0=full-frame (default: 256)\n"
-        << "  --iters <int>               Timed iterations per steady benchmark (default: 3)\n"
-        << "  --output <markdown-path>    Write full Markdown benchmark report to file\n"
-        << "  -h, --help                  Show this help message\n";
+        << "  --backend cpu|opencl|vulkan|all      Compute backends to benchmark (default: all; 'both'=cpu+opencl)\n"
+        << "  --mode auto|cpu|gpu|hybrid           Execution mode for P0-P4 suite (default: auto)\n"
+        << "  --hybrid-threshold <float_ms>        Hybrid min benefit ms (0=1.5ms default, <0=0ms forced)\n"
+        << "  --hybrid-benchmark <markdown-path>   Run v1.1.0 Three-Mode Hybrid benchmark suite and write report\n"
+        << "  --preview-w <int>                    Preview width (default: 1920)\n"
+        << "  --preview-h <int>                    Preview height (default: 1280)\n"
+        << "  --full-w <int>                       Full-resolution width (default: 7008)\n"
+        << "  --full-h <int>                       Full-resolution height (default: 4672)\n"
+        << "  --roi-w <int>                        100% ROI width (default: 1280)\n"
+        << "  --roi-h <int>                        100% ROI height (default: 720)\n"
+        << "  --tile-size <int>                    Tile size in pixels, 0=full-frame (default: 256)\n"
+        << "  --iters <int>                        Timed iterations per steady benchmark (default: 3)\n"
+        << "  --output <markdown-path>             Write full Markdown benchmark report to file\n"
+        << "  -h, --help                           Show this help message\n";
+}
+
+ExecutionMode parse_execution_mode(const std::string& mode) {
+    if (mode == "cpu") return ExecutionMode::CPU;
+    if (mode == "gpu") return ExecutionMode::GPU;
+    if (mode == "hybrid") return ExecutionMode::Hybrid;
+    return ExecutionMode::Auto;
 }
 
 bool parse_int_arg(int argc, char** argv, int& i, int32_t& out) {
@@ -62,6 +95,18 @@ bool parse_int_arg(int argc, char** argv, int& i, int32_t& out) {
     try {
         out = static_cast<int32_t>(std::stoi(argv[++i]));
         return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool parse_float_arg(int argc, char** argv, int& i, float& out) {
+    if (i + 1 >= argc) return false;
+    const std::string val = argv[++i];
+    try {
+        size_t pos = 0;
+        out = std::stof(val, &pos);
+        return pos == val.size() && std::isfinite(out);
     } catch (...) {
         return false;
     }
@@ -80,6 +125,26 @@ bool parse_args(int argc, char** argv, BenchConfig& cfg, bool& show_help) {
             if (cfg.backend != "cpu" && cfg.backend != "opencl" && cfg.backend != "vulkan" &&
                 cfg.backend != "both" && cfg.backend != "all") {
                 std::cerr << "Invalid --backend value: " << cfg.backend << "\n";
+                return false;
+            }
+        } else if (arg == "--mode") {
+            if (i + 1 >= argc) return false;
+            cfg.mode = argv[++i];
+            if (cfg.mode != "auto" && cfg.mode != "cpu" &&
+                cfg.mode != "gpu" && cfg.mode != "hybrid") {
+                std::cerr << "Invalid --mode value: " << cfg.mode << "\n";
+                return false;
+            }
+        } else if (arg == "--hybrid-threshold") {
+            if (!parse_float_arg(argc, argv, i, cfg.hybrid_threshold_ms)) {
+                std::cerr << "Invalid --hybrid-threshold value.\n";
+                return false;
+            }
+        } else if (arg == "--hybrid-benchmark") {
+            if (i + 1 >= argc) return false;
+            cfg.hybrid_benchmark_path = argv[++i];
+            if (cfg.hybrid_benchmark_path.empty()) {
+                std::cerr << "Empty path passed to --hybrid-benchmark.\n";
                 return false;
             }
         } else if (arg == "--preview-w") {
@@ -184,6 +249,117 @@ PhaseTimingStats median_phases(const std::vector<ExecutionStats>& runs) {
     return out;
 }
 
+struct BenchExecTarget {
+    std::string display_name;
+    ComputeBackend* primary = nullptr;
+    ComputeBackend* cpu = nullptr;
+    ComputeBackend* gpu = nullptr;
+    ExecutionMode mode = ExecutionMode::Auto;
+    float threshold_ms = 0.0f;
+};
+
+ConstImagePtr run_graph_with_target(ComputeGraph& graph,
+                                    NodeId output_node,
+                                    const std::string& output_port,
+                                    const BenchExecTarget& target,
+                                    HostBufferPool& host_pool,
+                                    const ExecuteOptions& opts,
+                                    ExecutionStats* out_stats) {
+    if (target.mode == ExecutionMode::Auto) {
+        return graph.execute(output_node, output_port, *target.primary, host_pool, opts, out_stats);
+    }
+    ExecuteOptions m_opts = opts;
+    m_opts.execution_mode = target.mode;
+    m_opts.hybrid_min_benefit_ms = target.threshold_ms;
+    return graph.execute_hybrid(output_node, output_port, *target.cpu, target.gpu, host_pool, m_opts, out_stats);
+}
+
+std::string trim_whitespace(std::string s) {
+    const auto first = s.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos) return "";
+    const auto last = s.find_last_not_of(" \t\r\n");
+    return s.substr(first, last - first + 1);
+}
+
+std::string query_cpu_brand_string() {
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    int info[4]{};
+    __cpuid(info, static_cast<int>(0x80000000u));
+    const unsigned int max_ext = static_cast<unsigned int>(info[0]);
+    if (max_ext >= 0x80000004u) {
+        char brand[49]{};
+        for (unsigned int i = 0; i < 3; ++i) {
+            __cpuid(info, static_cast<int>(0x80000002u + i));
+            std::memcpy(brand + i * 16, info, 16);
+        }
+        brand[48] = '\0';
+        std::string trimmed = trim_whitespace(brand);
+        if (!trimmed.empty()) return trimmed;
+    }
+#elif defined(__x86_64__) || defined(__i386__)
+    const unsigned int max_ext = __get_cpuid_max(0x80000000u, nullptr);
+    if (max_ext >= 0x80000004u) {
+        char brand[49]{};
+        unsigned int regs[4]{};
+        for (unsigned int i = 0; i < 3; ++i) {
+            __get_cpuid(0x80000002u + i, &regs[0], &regs[1], &regs[2], &regs[3]);
+            std::memcpy(brand + i * 16, regs, 16);
+        }
+        brand[48] = '\0';
+        std::string trimmed = trim_whitespace(brand);
+        if (!trimmed.empty()) return trimmed;
+    }
+#endif
+    return "x86_64/Host CPU";
+}
+
+std::string query_os_version_string() {
+#ifdef _WIN32
+    HMODULE ntdll = GetModuleHandleA("ntdll.dll");
+    if (ntdll) {
+        using RtlGetVersionFn = LONG(WINAPI*)(OSVERSIONINFOW*);
+        FARPROC proc = GetProcAddress(ntdll, "RtlGetVersion");
+        if (proc) {
+            RtlGetVersionFn rtl_get_version = nullptr;
+            static_assert(sizeof(rtl_get_version) == sizeof(proc), "Function pointer size mismatch");
+            std::memcpy(&rtl_get_version, &proc, sizeof(proc));
+            OSVERSIONINFOW osvi{};
+            osvi.dwOSVersionInfoSize = sizeof(osvi);
+            if (rtl_get_version && rtl_get_version(&osvi) == 0) {
+                if (osvi.dwMajorVersion == 10 && osvi.dwBuildNumber >= 22000) {
+                    return "Windows 11 (Build " + std::to_string(osvi.dwBuildNumber) + ")";
+                }
+                return "Windows " + std::to_string(osvi.dwMajorVersion) + "." +
+                       std::to_string(osvi.dwMinorVersion) + " (Build " +
+                       std::to_string(osvi.dwBuildNumber) + ")";
+            }
+        }
+    }
+    return "Windows";
+#elif defined(__APPLE__)
+    return "macOS";
+#else
+    return "Linux";
+#endif
+}
+
+std::string sanitize_md_cell(std::string s) {
+    for (char& c : s) {
+        if (c == '|') c = '/';
+        if (c == '\n' || c == '\r') c = ' ';
+    }
+    return s;
+}
+
+std::vector<EffectSpec> make_color_chain_specs() {
+    return {
+        {EffectKind::SkinTone, "SkinTone", {{"warmth", 0.15f}, {"evenness", 0.25f}, {"skin_protect", 0.85f}}, true},
+        {EffectKind::Whitening, "Whitening", {{"strength", 0.35f}, {"deyellow", 0.25f}, {"skin_protect", 0.85f}}, true},
+        {EffectKind::Rosiness, "Rosiness", {{"strength", 0.30f}, {"cheek_focus", 0.40f}, {"skin_protect", 0.85f}}, true},
+        {EffectKind::Brightening, "Brightening", {{"strength", 0.30f}, {"shadow_lift", 0.20f}, {"highlight_protect", 0.65f}, {"skin_protect", 0.30f}}, true},
+    };
+}
+
 const char* primary_param_key(EffectKind kind) {
     switch (kind) {
         case EffectKind::SkinTone: return "warmth";
@@ -193,7 +369,7 @@ const char* primary_param_key(EffectKind kind) {
     }
 }
 
-TierResult benchmark_tier(ComputeBackend& backend,
+TierResult benchmark_tier(const BenchExecTarget& target,
                           const ImagePtr& base_source,
                           const std::string& tier_label,
                           const Rect& roi,
@@ -201,8 +377,13 @@ TierResult benchmark_tier(ComputeBackend& backend,
                           int32_t steady_iters,
                           bool measure_warm_cache,
                           std::vector<PhaseProfileRow>* out_phases = nullptr) {
+    ComputeBackend& backend = *target.primary;
+    const bool is_cpu = (target.mode == ExecutionMode::CPU) ||
+                        (target.mode == ExecutionMode::Auto && backend.type() == BackendType::CPU);
+    const bool has_gpu_only_probe = !is_cpu && (target.mode != ExecutionMode::Hybrid);
+
     TierResult res;
-    res.backend_name = backend.name();
+    res.backend_name = target.display_name;
     res.tier_label = tier_label;
 
     try {
@@ -224,12 +405,12 @@ TierResult benchmark_tier(ComputeBackend& backend,
 
         // 1. Cold first run (includes pool misses, initial H2D upload, compute, D2H readback).
         ExecutionStats cold_stats;
-        auto cold_out = pipe.graph.execute(pipe.output_id, pipe.output_port,
-                                           backend, host_pool, opts, &cold_stats);
+        auto cold_out = run_graph_with_target(pipe.graph, pipe.output_id, pipe.output_port,
+                                              target, host_pool, opts, &cold_stats);
         (void)cold_out;
         res.cold_ms = cold_stats.total_ms;
         if (out_phases != nullptr) {
-            out_phases->push_back({backend.name(), tier_label + " — Cold", cold_stats.total_ms, cold_stats.phases});
+            out_phases->push_back({target.display_name, tier_label + " — Cold", cold_stats.total_ms, cold_stats.phases});
         }
 
         // 2. Warm cache hit (optional; zero nodes executed).
@@ -239,14 +420,15 @@ TierResult benchmark_tier(ComputeBackend& backend,
             warm_samples.reserve(static_cast<size_t>(warm_runs));
             for (int32_t k = 0; k < warm_runs; ++k) {
                 ExecutionStats ws;
-                pipe.graph.execute(pipe.output_id, pipe.output_port, backend, host_pool, opts, &ws);
+                run_graph_with_target(pipe.graph, pipe.output_id, pipe.output_port,
+                                      target, host_pool, opts, &ws);
                 warm_samples.push_back(ws.total_ms);
             }
             res.warm_cache_ms = median_value(warm_samples);
         }
 
         // Measure standalone H2D source upload on GPU separately for transparent reporting.
-        if (backend.type() != BackendType::CPU) {
+        if (!is_cpu) {
             ImagePtr upload_probe = base_source->clone();
             const auto t0 = std::chrono::steady_clock::now();
             backend.ensure_device(*upload_probe);
@@ -268,7 +450,8 @@ TierResult benchmark_tier(ComputeBackend& backend,
         for (int32_t k = 0; k < steady_iters; ++k) {
             backend.reset_stats();
             ExecutionStats st;
-            pipe.graph.execute(pipe.output_id, pipe.output_port, backend, host_pool, full_opts, &st);
+            run_graph_with_target(pipe.graph, pipe.output_id, pipe.output_port,
+                                  target, host_pool, full_opts, &st);
             steady_samples.push_back(st.total_ms);
             steady_d2h = st.transfers.d2h_transfers;
             steady_d2h_bytes = st.transfers.d2h_bytes;
@@ -278,12 +461,12 @@ TierResult benchmark_tier(ComputeBackend& backend,
         res.d2h_transfers = steady_d2h;
         res.d2h_bytes = steady_d2h_bytes;
         if (out_phases != nullptr) {
-            out_phases->push_back({backend.name(), tier_label + " — Steady Full",
+            out_phases->push_back({target.display_name, tier_label + " — Steady Full",
                                    res.steady_full_ms, median_phases(steady_runs)});
         }
 
         // 3b. On GPU, also measure pure device-resident compute (synchronized, zero D2H readback).
-        if (backend.type() != BackendType::CPU) {
+        if (has_gpu_only_probe) {
             ExecuteOptions dev_full_opts = full_opts;
             dev_full_opts.ensure_host_output = false;
             std::vector<double> dev_samples;
@@ -292,13 +475,14 @@ TierResult benchmark_tier(ComputeBackend& backend,
             dev_runs.reserve(static_cast<size_t>(steady_iters));
             for (int32_t k = 0; k < steady_iters; ++k) {
                 ExecutionStats st;
-                pipe.graph.execute(pipe.output_id, pipe.output_port, backend, host_pool, dev_full_opts, &st);
+                run_graph_with_target(pipe.graph, pipe.output_id, pipe.output_port,
+                                      target, host_pool, dev_full_opts, &st);
                 dev_samples.push_back(st.total_ms);
                 dev_runs.push_back(std::move(st));
             }
             res.steady_device_only_ms = median_value(dev_samples);
             if (out_phases != nullptr) {
-                out_phases->push_back({backend.name(), tier_label + " — Steady GPU-Only",
+                out_phases->push_back({target.display_name, tier_label + " — Steady GPU-Only",
                                        res.steady_device_only_ms, median_phases(dev_runs)});
             }
         }
@@ -314,17 +498,18 @@ TierResult benchmark_tier(ComputeBackend& backend,
             const float val = (k % 2 == 0) ? 0.25f : 0.10f;
             pipe.graph.set_param(last_effect, last_key, val);
             ExecutionStats st;
-            pipe.graph.execute(pipe.output_id, pipe.output_port, backend, host_pool, opts, &st);
+            run_graph_with_target(pipe.graph, pipe.output_id, pipe.output_port,
+                                  target, host_pool, opts, &st);
             inc_samples.push_back(st.total_ms);
             inc_runs.push_back(std::move(st));
         }
         res.incremental_last_ms = median_value(inc_samples);
         if (out_phases != nullptr) {
-            out_phases->push_back({backend.name(), tier_label + " — Inc Last Node",
+            out_phases->push_back({target.display_name, tier_label + " — Inc Last Node",
                                    res.incremental_last_ms, median_phases(inc_runs)});
         }
 
-        if (backend.type() != BackendType::CPU) {
+        if (has_gpu_only_probe) {
             ExecuteOptions dev_inc_opts = opts;
             dev_inc_opts.ensure_host_output = false;
             std::vector<double> dev_inc_samples;
@@ -335,13 +520,14 @@ TierResult benchmark_tier(ComputeBackend& backend,
                 const float val = (k % 2 == 0) ? 0.30f : 0.14f;
                 pipe.graph.set_param(last_effect, last_key, val);
                 ExecutionStats st;
-                pipe.graph.execute(pipe.output_id, pipe.output_port, backend, host_pool, dev_inc_opts, &st);
+                run_graph_with_target(pipe.graph, pipe.output_id, pipe.output_port,
+                                      target, host_pool, dev_inc_opts, &st);
                 dev_inc_samples.push_back(st.total_ms);
                 dev_inc_runs.push_back(std::move(st));
             }
             res.incremental_device_only_ms = median_value(dev_inc_samples);
             if (out_phases != nullptr) {
-                out_phases->push_back({backend.name(), tier_label + " — Inc Last GPU-Only",
+                out_phases->push_back({target.display_name, tier_label + " — Inc Last GPU-Only",
                                        res.incremental_device_only_ms, median_phases(dev_inc_runs)});
             }
         }
@@ -371,10 +557,11 @@ struct ScalingRow {
     bool has_marginal = false;
 };
 
-std::vector<ScalingRow> benchmark_scaling_curve(ComputeBackend& backend,
+std::vector<ScalingRow> benchmark_scaling_curve(const BenchExecTarget& target,
                                                 const ImagePtr& preview_src,
                                                 int32_t tile_size,
                                                 int32_t iters) {
+    ComputeBackend& backend = *target.primary;
     const std::vector<size_t> counts = {0, 1, 2, 3, 5, 9, 15};
     std::vector<ScalingRow> rows;
     rows.reserve(counts.size());
@@ -394,7 +581,8 @@ std::vector<ScalingRow> benchmark_scaling_curve(ComputeBackend& backend,
     opts.ensure_host_output = true;
     opts.force_full_recompute = true;
 
-    const bool is_cpu = (backend.type() == BackendType::CPU);
+    const bool is_cpu = (target.mode == ExecutionMode::CPU) ||
+                        (target.mode == ExecutionMode::Auto && backend.type() == BackendType::CPU);
 
     auto measure_pipeline = [&](size_t count, bool shared) -> double {
         const auto specs = make_p2_effect_specs(count);
@@ -414,14 +602,14 @@ std::vector<ScalingRow> benchmark_scaling_curve(ComputeBackend& backend,
         }
 
         if (do_warmup) {
-            pipe.graph.execute(pipe.output_id, pipe.output_port, backend, host_pool, opts, nullptr);
+            run_graph_with_target(pipe.graph, pipe.output_id, pipe.output_port, target, host_pool, opts, nullptr);
         }
 
         std::vector<double> samples;
         samples.reserve(static_cast<size_t>(run_iters));
         for (int32_t k = 0; k < run_iters; ++k) {
             ExecutionStats st;
-            pipe.graph.execute(pipe.output_id, pipe.output_port, backend, host_pool, opts, &st);
+            run_graph_with_target(pipe.graph, pipe.output_id, pipe.output_port, target, host_pool, opts, &st);
             samples.push_back(st.total_ms);
         }
         return median_value(samples);
@@ -476,12 +664,13 @@ struct IncrementalRow {
     double speedup = 1.0;
 };
 
-std::vector<IncrementalRow> benchmark_incremental(ComputeBackend& backend,
+std::vector<IncrementalRow> benchmark_incremental(const BenchExecTarget& target,
                                                   const ImagePtr& preview_src,
                                                   int32_t tile_size,
                                                   int32_t iters,
                                                   bool ensure_host_output = true,
                                                   const std::string& label_suffix = "") {
+    ComputeBackend& backend = *target.primary;
     std::vector<IncrementalRow> rows;
     HostBufferPool host_pool;
     backend.clear_pool();
@@ -504,14 +693,14 @@ std::vector<IncrementalRow> benchmark_incremental(ComputeBackend& backend,
         auto pipe = build_portrait_pipeline(src_ready, specs, true, 4.0f);
 
         // Warm-up cold pass.
-        pipe.graph.execute(pipe.output_id, pipe.output_port, backend, host_pool, inc_opts, nullptr);
+        run_graph_with_target(pipe.graph, pipe.output_id, pipe.output_port, target, host_pool, inc_opts, nullptr);
 
         // Full recompute baseline.
         std::vector<double> full_samples;
         full_samples.reserve(static_cast<size_t>(iters));
         for (int32_t k = 0; k < iters; ++k) {
             ExecutionStats st;
-            pipe.graph.execute(pipe.output_id, pipe.output_port, backend, host_pool, full_opts, &st);
+            run_graph_with_target(pipe.graph, pipe.output_id, pipe.output_port, target, host_pool, full_opts, &st);
             full_samples.push_back(st.total_ms);
         }
         const double full_ms = median_value(full_samples);
@@ -545,14 +734,14 @@ std::vector<IncrementalRow> benchmark_incremental(ComputeBackend& backend,
             for (int32_t k = 0; k < iters; ++k) {
                 pipe.graph.set_param(target_id, param_key, (k % 2 == 0) ? sc.val_a : sc.val_b);
                 ExecutionStats st;
-                pipe.graph.execute(pipe.output_id, pipe.output_port, backend, host_pool, inc_opts, &st);
+                run_graph_with_target(pipe.graph, pipe.output_id, pipe.output_port, target, host_pool, inc_opts, &st);
                 inc_samples.push_back(st.total_ms);
                 exec_nodes = st.nodes_executed;
                 total_nodes = st.nodes_total;
             }
 
             IncrementalRow row;
-            row.backend_name = backend.name() + label_suffix;
+            row.backend_name = target.display_name + label_suffix;
             row.effect_count = count;
             row.scenario = sc.label;
             row.nodes_executed = exec_nodes;
@@ -578,11 +767,12 @@ struct PoolResidencyRow {
     TransferStats single_pass_device_only;
 };
 
-PoolResidencyRow benchmark_pool_and_residency(ComputeBackend& backend,
+PoolResidencyRow benchmark_pool_and_residency(const BenchExecTarget& target,
                                               const ImagePtr& preview_src,
                                               int32_t tile_size) {
+    ComputeBackend& backend = *target.primary;
     PoolResidencyRow row;
-    row.backend_name = backend.name();
+    row.backend_name = target.display_name;
 
     HostBufferPool host_pool;
     backend.clear_pool();
@@ -607,7 +797,7 @@ PoolResidencyRow benchmark_pool_and_residency(ComputeBackend& backend,
                                          0.40f + 0.06f * static_cast<float>(iter));
                 }
             }
-            pipe.graph.execute(pipe.output_id, pipe.output_port, backend, host_pool, opts, nullptr);
+            run_graph_with_target(pipe.graph, pipe.output_id, pipe.output_port, target, host_pool, opts, nullptr);
         }
 
         row.host_stats = host_pool.stats();
@@ -628,7 +818,7 @@ PoolResidencyRow benchmark_pool_and_residency(ComputeBackend& backend,
         readback_opts.force_full_recompute = true;
 
         ExecutionStats st_readback;
-        pipe.graph.execute(pipe.output_id, pipe.output_port, backend, host_pool, readback_opts, &st_readback);
+        run_graph_with_target(pipe.graph, pipe.output_id, pipe.output_port, target, host_pool, readback_opts, &st_readback);
         row.single_pass_host_out = st_readback.transfers;
 
         // 2b. Staying GPU-resident (ensure_host_output = false): expects D2H=0 on GPU.
@@ -637,7 +827,7 @@ PoolResidencyRow benchmark_pool_and_residency(ComputeBackend& backend,
         dev_only_opts.ensure_host_output = false;
 
         ExecutionStats st_dev_only;
-        pipe.graph.execute(pipe.output_id, pipe.output_port, backend, host_pool, dev_only_opts, &st_dev_only);
+        run_graph_with_target(pipe.graph, pipe.output_id, pipe.output_port, target, host_pool, dev_only_opts, &st_dev_only);
         row.single_pass_device_only = st_dev_only.transfers;
     }
 
@@ -657,10 +847,11 @@ struct FusionRow {
     double saved_pct = 0.0;
 };
 
-std::vector<FusionRow> benchmark_fusion(ComputeBackend& backend,
+std::vector<FusionRow> benchmark_fusion(const BenchExecTarget& target,
                                         const ImagePtr& preview_src,
                                         int32_t tile_size,
                                         int32_t iters) {
+    ComputeBackend& backend = *target.primary;
     std::vector<FusionRow> rows;
     HostBufferPool host_pool;
     backend.clear_pool();
@@ -686,7 +877,9 @@ std::vector<FusionRow> benchmark_fusion(ComputeBackend& backend,
         {"10-Op Diverse P2 Pipeline", all10},
     };
 
-    const bool has_gpu_modes = (backend.type() != BackendType::CPU);
+    const bool is_cpu = (target.mode == ExecutionMode::CPU) ||
+                        (target.mode == ExecutionMode::Auto && backend.type() == BackendType::CPU);
+    const bool has_gpu_modes = !is_cpu && (target.mode != ExecutionMode::Hybrid);
     const std::vector<std::pair<bool, std::string>> readback_modes =
         has_gpu_modes
             ? std::vector<std::pair<bool, std::string>>{{true, " (w/ D2H)"}, {false, " (GPU-Resident)"}}
@@ -704,7 +897,7 @@ std::vector<FusionRow> benchmark_fusion(ComputeBackend& backend,
                 opts.enable_fusion = enable_fusion;
 
                 ExecutionStats warm_st;
-                pipe.graph.execute(pipe.output_id, pipe.output_port, backend, host_pool, opts, &warm_st);
+                run_graph_with_target(pipe.graph, pipe.output_id, pipe.output_port, target, host_pool, opts, &warm_st);
                 out_passes = warm_st.fused_passes;
                 out_nodes = warm_st.nodes_fused;
 
@@ -712,7 +905,7 @@ std::vector<FusionRow> benchmark_fusion(ComputeBackend& backend,
                 samples.reserve(static_cast<size_t>(iters));
                 for (int32_t k = 0; k < iters; ++k) {
                     ExecutionStats st;
-                    pipe.graph.execute(pipe.output_id, pipe.output_port, backend, host_pool, opts, &st);
+                    run_graph_with_target(pipe.graph, pipe.output_id, pipe.output_port, target, host_pool, opts, &st);
                     samples.push_back(st.total_ms);
                 }
                 return median_value(samples);
@@ -724,7 +917,7 @@ std::vector<FusionRow> benchmark_fusion(ComputeBackend& backend,
             const double fused_ms = run_mode(true, f_passes, f_nodes);
 
             FusionRow row;
-            row.backend_name = backend.name() + mode.second;
+            row.backend_name = target.display_name + mode.second;
             row.workload = wl.name;
             row.fused_passes = f_passes;
             row.nodes_fused = f_nodes;
@@ -854,6 +1047,566 @@ BatchWatermarkRow benchmark_batch_and_watermarks(ComputeBackend& backend, int32_
     return row;
 }
 
+struct HybridBenchRow {
+    std::string workload;
+    std::string resolution;
+    std::string mode_label;
+    bool ok = true;
+    std::string error_msg;
+    double median_ms = 0.0;
+    double cpu_ref_ms = 0.0;
+    double gpu_ref_ms = 0.0;
+    uint32_t cpu_tiles = 0;
+    uint32_t gpu_tiles = 0;
+    uint32_t total_tiles = 0;
+    bool is_hybrid_row = false;
+    bool used_fallback = false;
+    std::string fallback_reason;
+    HybridStats hybrid_stats;
+};
+
+struct HybridProbeResult {
+    bool ok = true;
+    std::string error_msg;
+    double median_ms = 0.0;
+    ExecutionStats rep_stats;
+    uint32_t full_tile_count = 0;
+};
+
+HybridProbeResult measure_hybrid_point(const std::vector<EffectSpec>& specs,
+                                       bool with_face_analysis,
+                                       const ImagePtr& base_src,
+                                       ComputeBackend& cpu_backend,
+                                       ComputeBackend* gpu_backend,
+                                       int32_t tile_size,
+                                       int32_t iters,
+                                       ExecutionMode mode,
+                                       float threshold_ms,
+                                       bool warm_source,
+                                       bool ensure_host_output = true,
+                                       bool enable_fusion = false) {
+    HybridProbeResult out;
+    out.full_tile_count = static_cast<uint32_t>(
+        TileScheduler::partition(base_src->width(), base_src->height(), tile_size, 0, Rect{}).size());
+
+    std::vector<double> times;
+    std::vector<ExecutionStats> runs;
+    times.reserve(static_cast<size_t>(iters));
+    runs.reserve(static_cast<size_t>(iters));
+
+    try {
+        if (warm_source) {
+            HostBufferPool host_pool;
+            if (gpu_backend) {
+                gpu_backend->clear_pool();
+                gpu_backend->reset_stats();
+            }
+            ImagePtr src = base_src->clone();
+            if (gpu_backend && mode != ExecutionMode::CPU) {
+                gpu_backend->ensure_device(*src);
+                gpu_backend->synchronize();
+            }
+            auto pipe = build_portrait_pipeline(src, specs, true, 4.0f, with_face_analysis);
+
+            ExecuteOptions opts;
+            opts.tile_size = tile_size;
+            opts.resolution_scale = 1.0f;
+            opts.ensure_host_output = ensure_host_output;
+            opts.force_full_recompute = true;
+            opts.enable_fusion = enable_fusion;
+            opts.execution_mode = mode;
+            opts.hybrid_min_benefit_ms = threshold_ms;
+
+            // Warmup pass: warms buffer pools and calibrates HybridCostModel EMA.
+            pipe.graph.execute_hybrid(pipe.output_id, pipe.output_port,
+                                      cpu_backend, gpu_backend, host_pool, opts, nullptr);
+
+            for (int32_t k = 0; k < iters; ++k) {
+                ExecutionStats st;
+                pipe.graph.execute_hybrid(pipe.output_id, pipe.output_port,
+                                          cpu_backend, gpu_backend, host_pool, opts, &st);
+                times.push_back(st.total_ms);
+                runs.push_back(std::move(st));
+            }
+
+            pipe.graph.clear_cache();
+            src.reset();
+            host_pool.clear();
+            if (gpu_backend) {
+                gpu_backend->clear_pool();
+            }
+        } else {
+            for (int32_t k = 0; k < iters; ++k) {
+                HostBufferPool cold_pool;
+                if (gpu_backend) {
+                    gpu_backend->clear_pool();
+                    gpu_backend->reset_stats();
+                }
+                ImagePtr src = base_src->clone();  // Fresh HostOnly buffer
+                auto pipe = build_portrait_pipeline(src, specs, true, 4.0f, with_face_analysis);
+
+                ExecuteOptions opts;
+                opts.tile_size = tile_size;
+                opts.resolution_scale = 1.0f;
+                opts.ensure_host_output = ensure_host_output;
+                opts.force_full_recompute = false;
+                opts.enable_fusion = enable_fusion;
+                opts.execution_mode = mode;
+                opts.hybrid_min_benefit_ms = threshold_ms;
+
+                ExecutionStats st;
+                pipe.graph.execute_hybrid(pipe.output_id, pipe.output_port,
+                                          cpu_backend, gpu_backend, cold_pool, opts, &st);
+                times.push_back(st.total_ms);
+                runs.push_back(std::move(st));
+
+                pipe.graph.clear_cache();
+                src.reset();
+                cold_pool.clear();
+                if (gpu_backend) {
+                    gpu_backend->clear_pool();
+                }
+            }
+        }
+
+        std::vector<size_t> order(times.size());
+        for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+        std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return times[a] < times[b]; });
+
+        out.median_ms = median_value(times);
+        out.rep_stats = runs[order[order.size() / 2]];
+    } catch (const std::exception& ex) {
+        out.ok = false;
+        out.error_msg = ex.what();
+        if (gpu_backend) {
+            gpu_backend->clear_pool();
+        }
+        std::cerr << "[HybridBench]   ERROR (" << execution_mode_name(mode)
+                  << (gpu_backend ? (" " + gpu_backend->name()) : "")
+                  << "): " << ex.what() << "\n";
+    }
+    return out;
+}
+
+std::string make_res_label(int32_t w, int32_t h) {
+    const double mp = (static_cast<double>(w) * static_cast<double>(h)) / 1e6;
+    return std::to_string(w) + "x" + std::to_string(h) + " (" + fmt_num(mp, 2) + " MP)";
+}
+
+void append_hybrid_table_rows(std::ostringstream& md, const std::vector<HybridBenchRow>& rows) {
+    md << "| Workload | Resolution | Mode | Median Time (ms) | Speedup vs CPU | Speedup vs GPU | "
+       << "Tiles (CPU / GPU / Total) | Fallback / Reason |\n"
+       << "| --- | --- | --- | ---: | ---: | ---: | ---: | --- |\n";
+    for (const auto& r : rows) {
+        if (!r.ok) {
+            md << "| " << r.workload << " | " << r.resolution << " | " << r.mode_label
+               << " | N/A | — | — | — | Error: " << sanitize_md_cell(r.error_msg) << " |\n";
+            continue;
+        }
+        const std::string vs_cpu = (r.cpu_ref_ms > 1e-6 && r.median_ms > 1e-6)
+                                       ? (fmt_num(r.cpu_ref_ms / r.median_ms, 2) + "x")
+                                       : "—";
+        const std::string vs_gpu = (r.gpu_ref_ms > 1e-6 && r.median_ms > 1e-6)
+                                       ? (fmt_num(r.gpu_ref_ms / r.median_ms, 2) + "x")
+                                       : "—";
+        const std::string tiles_str = std::to_string(r.cpu_tiles) + " / " +
+                                      std::to_string(r.gpu_tiles) + " / " +
+                                      std::to_string(r.total_tiles);
+        std::string fb_str = "—";
+        if (r.is_hybrid_row) {
+            if (r.used_fallback) {
+                fb_str = r.fallback_reason.empty()
+                             ? "Yes"
+                             : ("Yes: " + sanitize_md_cell(r.fallback_reason));
+            } else {
+                fb_str = "No";
+            }
+        }
+        md << "| " << r.workload << " | " << r.resolution << " | " << r.mode_label << " | "
+           << fmt_ms(r.median_ms) << " | " << vs_cpu << " | " << vs_gpu << " | "
+           << tiles_str << " | " << fb_str << " |\n";
+    }
+}
+
+int run_hybrid_benchmark_suite(const BenchConfig& cfg,
+                               ComputeBackend& cpu_backend,
+                               ComputeBackend* opencl_backend,
+                               ComputeBackend* vulkan_backend,
+                               uint32_t hw_threads) {
+    const bool has_vulkan = (vulkan_backend && vulkan_backend->is_available());
+    const bool has_opencl = (opencl_backend && opencl_backend->is_available());
+
+    ComputeBackend* primary_gpu = nullptr;
+    if (cfg.backend == "vulkan") {
+        if (!has_vulkan) {
+            std::cerr << "Error: --backend vulkan requested, but Vulkan is unavailable.\n";
+            return 1;
+        }
+        primary_gpu = vulkan_backend;
+    } else if (cfg.backend == "opencl") {
+        if (!has_opencl) {
+            std::cerr << "Error: --backend opencl requested, but OpenCL is unavailable.\n";
+            return 1;
+        }
+        primary_gpu = opencl_backend;
+    } else {
+        primary_gpu = has_vulkan ? vulkan_backend : (has_opencl ? opencl_backend : nullptr);
+    }
+
+    if (!primary_gpu) {
+        std::cerr << "Error: no GPU backend available for Three-Mode Hybrid benchmark.\n";
+        return 1;
+    }
+
+    const std::string cpu_brand = query_cpu_brand_string();
+    const std::string os_version = query_os_version_string();
+
+    struct WorkloadDef {
+        std::string name;
+        std::vector<EffectSpec> specs;
+        bool with_face_analysis = false;
+        bool enable_fusion = false;
+    };
+    const std::vector<WorkloadDef> workloads = {
+        {"Texture Chain (3-op P1.5)", make_p15_effect_specs(3), false, false},
+        {"Color Grading Chain (4-op P2)", make_color_chain_specs(), false, false},
+        {"Full Portrait Preset (10-op P2 + FaceAnalysis)", make_p2_effect_specs(10), true, false},
+    };
+    const WorkloadDef fused_10op_workload{
+        "Full Portrait Preset Fused (10-op P2 + FaceAnalysis)", make_p2_effect_specs(10), true, true};
+
+    struct ResDef {
+        int32_t w = 0;
+        int32_t h = 0;
+        std::string label;
+        bool is_large = false;
+    };
+    const std::vector<ResDef> resolutions = {
+        {512, 512, make_res_label(512, 512), false},
+        {1920, 1280, make_res_label(1920, 1280), false},
+        {3840, 2160, make_res_label(3840, 2160), true},
+        {7008, 4672, make_res_label(7008, 4672), true},
+    };
+
+    std::vector<HybridBenchRow> warm_rows;
+    std::vector<HybridBenchRow> cold_rows;
+    std::vector<HybridBenchRow> telemetry_rows;
+
+    auto make_row = [](const std::string& wl,
+                       const std::string& res_label,
+                       const std::string& mode_label,
+                       const HybridProbeResult& probe,
+                       double cpu_ms,
+                       double gpu_ms,
+                       ExecutionMode mode) {
+        HybridBenchRow row;
+        row.workload = wl;
+        row.resolution = res_label;
+        row.mode_label = mode_label;
+        row.ok = probe.ok;
+        row.error_msg = probe.error_msg;
+        row.median_ms = probe.median_ms;
+        row.cpu_ref_ms = cpu_ms;
+        row.gpu_ref_ms = gpu_ms;
+        if (mode == ExecutionMode::CPU) {
+            row.cpu_tiles = probe.full_tile_count;
+            row.gpu_tiles = 0;
+            row.total_tiles = probe.full_tile_count;
+            row.is_hybrid_row = false;
+        } else if (mode == ExecutionMode::GPU) {
+            row.cpu_tiles = 0;
+            row.gpu_tiles = probe.full_tile_count;
+            row.total_tiles = probe.full_tile_count;
+            row.is_hybrid_row = false;
+        } else {
+            row.cpu_tiles = probe.rep_stats.hybrid.cpu_tiles;
+            row.gpu_tiles = probe.rep_stats.hybrid.gpu_tiles;
+            row.total_tiles = probe.rep_stats.hybrid.total_tiles;
+            row.is_hybrid_row = true;
+            row.used_fallback = probe.rep_stats.hybrid.used_fallback;
+            row.fallback_reason = probe.rep_stats.hybrid.fallback_reason;
+            row.hybrid_stats = probe.rep_stats.hybrid;
+        }
+        return row;
+    };
+
+    const bool has_custom_threshold = (cfg.hybrid_threshold_ms > 0.0f);
+
+    for (const auto& res : resolutions) {
+        std::cerr << "[HybridBench] Generating synthetic portrait " << res.label << "...\n";
+        ImagePtr base_src = generate_synthetic_portrait(res.w, res.h, 42);
+
+        std::vector<WorkloadDef> res_workloads = workloads;
+        if (res.w >= 7000) {
+            res_workloads.push_back(fused_10op_workload);
+        }
+
+        for (const auto& wl : res_workloads) {
+            std::cerr << "[HybridBench]   Warm-Source " << res.label << " | " << wl.name << "...\n";
+            const auto p_cpu = measure_hybrid_point(
+                wl.specs, wl.with_face_analysis, base_src, cpu_backend, nullptr,
+                cfg.tile_size, cfg.iters, ExecutionMode::CPU, 0.0f, true, true, wl.enable_fusion);
+            const auto p_gpu = measure_hybrid_point(
+                wl.specs, wl.with_face_analysis, base_src, cpu_backend, primary_gpu,
+                cfg.tile_size, cfg.iters, ExecutionMode::GPU, 0.0f, true, true, wl.enable_fusion);
+            const auto p_hyb_def = measure_hybrid_point(
+                wl.specs, wl.with_face_analysis, base_src, cpu_backend, primary_gpu,
+                cfg.tile_size, cfg.iters, ExecutionMode::Hybrid, 0.0f, true, true, wl.enable_fusion);
+            const auto p_hyb_frc = measure_hybrid_point(
+                wl.specs, wl.with_face_analysis, base_src, cpu_backend, primary_gpu,
+                cfg.tile_size, cfg.iters, ExecutionMode::Hybrid, -1.0f, true, true, wl.enable_fusion);
+
+            const std::string gpu_label = "GPU (" + primary_gpu->name() + ")";
+            warm_rows.push_back(make_row(wl.name, res.label, "CPU", p_cpu, p_cpu.median_ms, p_gpu.median_ms, ExecutionMode::CPU));
+            warm_rows.push_back(make_row(wl.name, res.label, gpu_label, p_gpu, p_cpu.median_ms, p_gpu.median_ms, ExecutionMode::GPU));
+            auto row_def = make_row(wl.name, res.label, "HYBRID (default)", p_hyb_def, p_cpu.median_ms, p_gpu.median_ms, ExecutionMode::Hybrid);
+            auto row_frc = make_row(wl.name, res.label, "HYBRID (forced)", p_hyb_frc, p_cpu.median_ms, p_gpu.median_ms, ExecutionMode::Hybrid);
+            warm_rows.push_back(row_def);
+            warm_rows.push_back(row_frc);
+            telemetry_rows.push_back(row_def);
+            telemetry_rows.push_back(row_frc);
+
+            if (has_custom_threshold) {
+                const auto p_hyb_cst = measure_hybrid_point(
+                    wl.specs, wl.with_face_analysis, base_src, cpu_backend, primary_gpu,
+                    cfg.tile_size, cfg.iters, ExecutionMode::Hybrid, cfg.hybrid_threshold_ms, true, true, wl.enable_fusion);
+                auto row_cst = make_row(
+                    wl.name, res.label,
+                    "HYBRID (threshold=" + fmt_num(cfg.hybrid_threshold_ms, 2) + "ms)",
+                    p_hyb_cst, p_cpu.median_ms, p_gpu.median_ms, ExecutionMode::Hybrid);
+                warm_rows.push_back(row_cst);
+            }
+
+            if (res.is_large) {
+                std::cerr << "[HybridBench]   Cold First Run " << res.label << " | " << wl.name << "...\n";
+                const auto c_cpu = measure_hybrid_point(
+                    wl.specs, wl.with_face_analysis, base_src, cpu_backend, nullptr,
+                    cfg.tile_size, cfg.iters, ExecutionMode::CPU, 0.0f, false, true, wl.enable_fusion);
+                const auto c_gpu = measure_hybrid_point(
+                    wl.specs, wl.with_face_analysis, base_src, cpu_backend, primary_gpu,
+                    cfg.tile_size, cfg.iters, ExecutionMode::GPU, 0.0f, false, true, wl.enable_fusion);
+                const auto c_hyb_def = measure_hybrid_point(
+                    wl.specs, wl.with_face_analysis, base_src, cpu_backend, primary_gpu,
+                    cfg.tile_size, cfg.iters, ExecutionMode::Hybrid, 0.0f, false, true, wl.enable_fusion);
+                const auto c_hyb_frc = measure_hybrid_point(
+                    wl.specs, wl.with_face_analysis, base_src, cpu_backend, primary_gpu,
+                    cfg.tile_size, cfg.iters, ExecutionMode::Hybrid, -1.0f, false, true, wl.enable_fusion);
+
+                cold_rows.push_back(make_row(wl.name, res.label, "CPU", c_cpu, c_cpu.median_ms, c_gpu.median_ms, ExecutionMode::CPU));
+                cold_rows.push_back(make_row(wl.name, res.label, gpu_label, c_gpu, c_cpu.median_ms, c_gpu.median_ms, ExecutionMode::GPU));
+                cold_rows.push_back(make_row(wl.name, res.label, "HYBRID (default)", c_hyb_def, c_cpu.median_ms, c_gpu.median_ms, ExecutionMode::Hybrid));
+                cold_rows.push_back(make_row(wl.name, res.label, "HYBRID (forced)", c_hyb_frc, c_cpu.median_ms, c_gpu.median_ms, ExecutionMode::Hybrid));
+            }
+        }
+    }
+
+    // Vulkan vs OpenCL comparison when both GPU backends are available.
+    std::vector<HybridBenchRow> gpu_cmp_rows;
+    if (has_vulkan && has_opencl && cfg.backend != "vulkan" && cfg.backend != "opencl") {
+        const std::vector<ResDef> cmp_resolutions = {
+            {1920, 1280, make_res_label(1920, 1280), false},
+            {3840, 2160, make_res_label(3840, 2160), true},
+            {7008, 4672, make_res_label(7008, 4672), true},
+        };
+        const std::vector<WorkloadDef> cmp_workloads = {
+            workloads[0],
+            workloads[2],
+        };
+        for (const auto& res : cmp_resolutions) {
+            ImagePtr base_src = generate_synthetic_portrait(res.w, res.h, 42);
+            std::vector<WorkloadDef> res_cmp_wls = cmp_workloads;
+            if (res.w >= 7000) {
+                res_cmp_wls.push_back(fused_10op_workload);
+            }
+            for (const auto& wl : res_cmp_wls) {
+                std::cerr << "[HybridBench]   Vulkan vs OpenCL " << res.label << " | " << wl.name << "...\n";
+                double cpu_ref = 0.0;
+                for (const auto& wr : warm_rows) {
+                    if (wr.workload == wl.name && wr.resolution == res.label && wr.mode_label == "CPU") {
+                        cpu_ref = wr.median_ms;
+                        break;
+                    }
+                }
+                for (ComputeBackend* gpu : {vulkan_backend, opencl_backend}) {
+                    const auto g_only = measure_hybrid_point(
+                        wl.specs, wl.with_face_analysis, base_src, cpu_backend, gpu,
+                        cfg.tile_size, cfg.iters, ExecutionMode::GPU, 0.0f, true, true, wl.enable_fusion);
+                    const auto g_def = measure_hybrid_point(
+                        wl.specs, wl.with_face_analysis, base_src, cpu_backend, gpu,
+                        cfg.tile_size, cfg.iters, ExecutionMode::Hybrid, 0.0f, true, true, wl.enable_fusion);
+                    const auto g_frc = measure_hybrid_point(
+                        wl.specs, wl.with_face_analysis, base_src, cpu_backend, gpu,
+                        cfg.tile_size, cfg.iters, ExecutionMode::Hybrid, -1.0f, true, true, wl.enable_fusion);
+
+                    gpu_cmp_rows.push_back(make_row(
+                        wl.name, res.label, "GPU (" + gpu->name() + ")",
+                        g_only, cpu_ref, g_only.median_ms, ExecutionMode::GPU));
+                    gpu_cmp_rows.push_back(make_row(
+                        wl.name, res.label, "HYBRID (default, " + gpu->name() + ")",
+                        g_def, cpu_ref, g_only.median_ms, ExecutionMode::Hybrid));
+                    gpu_cmp_rows.push_back(make_row(
+                        wl.name, res.label, "HYBRID (forced, " + gpu->name() + ")",
+                        g_frc, cpu_ref, g_only.median_ms, ExecutionMode::Hybrid));
+                }
+            }
+        }
+    }
+
+    // Device-resident (ensure_host_output = false) single-GPU fallback verification probe.
+    std::vector<HybridBenchRow> device_resident_rows;
+    {
+        std::cerr << "[HybridBench]   Device-Resident (ensure_host_output=false) probe on 3840x2160...\n";
+        ImagePtr src_4k = generate_synthetic_portrait(3840, 2160, 42);
+        const auto& wl = workloads[2];
+        const std::string res_4k = make_res_label(3840, 2160);
+        const auto p_gpu_dev = measure_hybrid_point(
+            wl.specs, wl.with_face_analysis, src_4k, cpu_backend, primary_gpu,
+            cfg.tile_size, cfg.iters, ExecutionMode::GPU, 0.0f, true, false);
+        const auto p_hyb_dev_def = measure_hybrid_point(
+            wl.specs, wl.with_face_analysis, src_4k, cpu_backend, primary_gpu,
+            cfg.tile_size, cfg.iters, ExecutionMode::Hybrid, 0.0f, true, false);
+        const auto p_hyb_dev_frc = measure_hybrid_point(
+            wl.specs, wl.with_face_analysis, src_4k, cpu_backend, primary_gpu,
+            cfg.tile_size, cfg.iters, ExecutionMode::Hybrid, -1.0f, true, false);
+
+        double cpu_ref = 0.0;
+        for (const auto& wr : warm_rows) {
+            if (wr.workload == wl.name && wr.resolution == res_4k && wr.mode_label == "CPU") {
+                cpu_ref = wr.median_ms;
+                break;
+            }
+        }
+        device_resident_rows.push_back(make_row(
+            wl.name + " [ensure_host=false]", res_4k, "GPU (" + primary_gpu->name() + ")",
+            p_gpu_dev, cpu_ref, p_gpu_dev.median_ms, ExecutionMode::GPU));
+        device_resident_rows.push_back(make_row(
+            wl.name + " [ensure_host=false]", res_4k, "HYBRID (default)",
+            p_hyb_dev_def, cpu_ref, p_gpu_dev.median_ms, ExecutionMode::Hybrid));
+        device_resident_rows.push_back(make_row(
+            wl.name + " [ensure_host=false]", res_4k, "HYBRID (forced)",
+            p_hyb_dev_frc, cpu_ref, p_gpu_dev.median_ms, ExecutionMode::Hybrid));
+    }
+
+    // Format Markdown Report.
+    std::ostringstream md;
+    md << "# PortraitFlow v1.1.0 Three-Mode Hybrid Benchmark Report\n\n";
+    md << "> **Methodology & Synthetic Generator Disclosure**\n"
+       << "> - All measurements were executed directly by `portraitflow_bench --hybrid-benchmark` on this host; "
+       << "zero figures are estimated or interpolated.\n"
+       << "> - Inputs use PortraitFlow's deterministic synthetic portrait generator (`generate_synthetic_portrait`), "
+       << "which exercises skin smoothing, frequency separation, color grading, and face/body geometry warps — "
+       << "**NOT photographic visual-quality sign-off**.\n"
+       << "> - Every steady-state and cold-start timing is the **median of " << cfg.iters
+       << " real execution runs** (`tile_size=" << cfg.tile_size << " px`).\n"
+       << "> - **Warm-Source Steady Export** pre-uploads the source buffer to GPU VRAM once and runs 1 warmup pass "
+       << "(warming pools and calibrating the runtime EMA cost model) before timing `force_full_recompute=true` "
+       << "with `ensure_host_output=true`.\n"
+       << "> - **Cold First Run** starts each iteration from a fresh `HostOnly` source clone, fresh `ComputeGraph` "
+       << "(cold cost-model seed), and cleared buffer pools (`force_full_recompute=false`).\n\n";
+
+    md << "## 1. Host Hardware & Environment\n\n"
+       << "| Component | Measured Configuration |\n"
+       << "| --- | --- |\n"
+       << "| Operating System | " << os_version << " |\n"
+       << "| Host CPU | " << cpu_brand << " (hardware threads: " << hw_threads << ") |\n"
+       << "| CPU Backend (`cpu->device_info()`) | " << cpu_backend.device_info() << " |\n"
+       << "| Vulkan Backend (`vulkan->device_info()`) | "
+       << (has_vulkan ? vulkan_backend->device_info()
+                      : ("Unavailable — " + (vulkan_backend ? vulkan_backend->unavailability_reason() : "null")))
+       << " |\n"
+       << "| OpenCL Backend (`opencl->device_info()`) | "
+       << (has_opencl ? opencl_backend->device_info()
+                      : ("Unavailable — " + (opencl_backend ? opencl_backend->unavailability_reason() : "null")))
+       << " |\n"
+       << "| Primary GPU for Matrix | " << primary_gpu->name() << " |\n"
+       << "| Tile Size / Timed Runs | " << cfg.tile_size << " px / median of " << cfg.iters << " runs |\n"
+       << "| Hybrid Default Threshold | " << fmt_num(ExecuteOptions::kDefaultHybridMinBenefitMs, 2)
+       << " ms net predicted savings (`hybrid_min_benefit_ms = 0.0f`) |\n\n";
+
+    md << "## 2. Hybrid Cost Model & Threshold Architecture\n\n"
+       << "- **Cost Model Selected**: **Measured Operator Profile Seed + Runtime EMA Calibration** (`HybridCostModel`, "
+       << "instance-owned by `ComputeGraph`).\n"
+       << "- **Why This Model**: Pure offline static tables fail across different host CPU/GPU hardware ratios, while "
+       << "pure online probing stalls Frame 1 on small or negative-gain images. Seeding `HybridCostModel` with measured "
+       << "operator `ms/MP`, dispatch launch, and H2D/D2H bandwidth priors enables accurate **Frame-1 cold-start gating**, "
+       << "while runtime Exponential Moving Average (EMA) updates (`observe_execution`, `observe_tile_rate`) automatically "
+       << "calibrate compute and PCIe transfer scales to the actual host hardware at runtime.\n"
+       << "- **Default Net-Benefit Threshold (`1.5 ms`)**: `HybridCostModel::evaluate` predicts `T_cpu_only`, `T_gpu_only`, "
+       << "`T_single = min(T_cpu_only, T_gpu_only)`, and concurrent `T_hybrid_est`. Hybrid execution is activated only when "
+       << "`predicted_benefit_ms = T_single - T_hybrid_est >= 1.5 ms` (`ExecuteOptions::kDefaultHybridMinBenefitMs`), "
+       << "falling back cleanly to single-device execution when synchronization/readback overhead outweighs splitting.\n"
+       << "- **Straggler Tail-Guard**: During concurrent work-queue execution, the CPU worker refuses to pull another tile "
+       << "when predicted CPU tile duration exceeds estimated GPU remaining queue duration, preventing slow CPU tail tiles "
+       << "from delaying frame completion.\n"
+       << "- **`ensure_host_output = false` Single-GPU Rule**: When callers request device-resident output without host "
+       << "readback, splitting tiles to the CPU would require re-uploading CPU tiles across PCIe to VRAM. `HybridCostModel` "
+       << "routes `ensure_host_output = false` directly to single GPU (`used_fallback = true`).\n\n";
+
+    md << "## 3. Three-Mode Performance Matrix — Warm-Source Steady Export\n\n"
+       << "*Compares `CPU`, `GPU (" << primary_gpu->name() << ")`, `HYBRID (default)` (`1.5 ms` benefit gate), "
+       << "and `HYBRID (forced)` (`hybrid_min_benefit_ms = -1.0`, `0.0 ms` barrier) across small and large images.*\n\n";
+    append_hybrid_table_rows(md, warm_rows);
+    md << "\n";
+
+    md << "## 4. Cold First Run — Large Images (`HostOnly` Source & Cleared Pools)\n\n"
+       << "*Includes initial GPU H2D upload (occurring inside the GPU worker while the CPU worker starts immediately at `t = 0`) "
+       << "and cold-start `HybridCostModel` gating.*\n\n";
+    append_hybrid_table_rows(md, cold_rows);
+    md << "\n";
+
+    if (!gpu_cmp_rows.empty()) {
+        md << "## 5. Vulkan vs OpenCL Hybrid Comparison (Warm-Source Steady Export)\n\n"
+           << "*Evaluates both GPU backends individually and paired with CPU (`" << cpu_brand << "`) in Hybrid mode.*\n\n";
+        append_hybrid_table_rows(md, gpu_cmp_rows);
+        md << "\n";
+    }
+
+    md << "## " << (gpu_cmp_rows.empty() ? "5" : "6")
+       << ". Hybrid Worker Telemetry & Device-Residency Verification\n\n"
+       << "### Device-Resident Output (`ensure_host_output = false`) Single-GPU Rule\n\n";
+    append_hybrid_table_rows(md, device_resident_rows);
+    md << "\n";
+
+    md << "### Per-Workload Cost-Model Predictions & Worker Timings (Warm-Source Steady Export)\n\n"
+       << "| Workload | Resolution | Mode | Pred Single (ms) | Pred Hybrid (ms) | Pred Benefit (ms) | "
+       << "CPU Worker (ms) | GPU Worker (ms) | Coord Sync (ms) | Queue Pops |\n"
+       << "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n";
+    for (const auto& r : telemetry_rows) {
+        if (!r.ok) {
+            md << "| " << r.workload << " | " << r.resolution << " | " << r.mode_label
+               << " | N/A | N/A | N/A | N/A | N/A | N/A | — |\n";
+            continue;
+        }
+        const auto& hs = r.hybrid_stats;
+        md << "| " << r.workload << " | " << r.resolution << " | " << r.mode_label << " | "
+           << fmt_ms(hs.predicted_single_ms) << " | " << fmt_ms(hs.predicted_hybrid_ms) << " | "
+           << fmt_ms(hs.predicted_benefit_ms) << " | " << fmt_ms(hs.cpu_worker_ms) << " | "
+           << fmt_ms(hs.gpu_worker_ms) << " | " << fmt_ms(hs.coord_sync_ms) << " | "
+           << hs.work_queue_pops << " |\n";
+    }
+    md << "\n";
+
+    const std::string report_text = md.str();
+    std::cout << report_text;
+
+    namespace fs = std::filesystem;
+    const fs::path out_path(cfg.hybrid_benchmark_path);
+    if (out_path.has_parent_path()) {
+        std::error_code ec;
+        fs::create_directories(out_path.parent_path(), ec);
+    }
+    std::ofstream ofs(cfg.hybrid_benchmark_path, std::ios::binary | std::ios::trunc);
+    if (!ofs) {
+        std::cerr << "Error: failed to open --hybrid-benchmark file for writing: "
+                  << cfg.hybrid_benchmark_path << "\n";
+        return 1;
+    }
+    ofs << report_text;
+    ofs.close();
+    std::cerr << "Wrote Hybrid benchmark report to: " << cfg.hybrid_benchmark_path << "\n";
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -873,33 +1626,101 @@ int main(int argc, char** argv) {
     auto opencl_backend = create_opencl_backend();
     auto vulkan_backend = create_vulkan_backend();
 
+    if (!cfg.hybrid_benchmark_path.empty()) {
+        return run_hybrid_benchmark_suite(
+            cfg, *cpu_backend, opencl_backend.get(), vulkan_backend.get(), hw_threads);
+    }
+
+    const ExecutionMode exec_mode = parse_execution_mode(cfg.mode);
     const bool want_cpu = (cfg.backend == "cpu" || cfg.backend == "both" || cfg.backend == "all");
     const bool want_opencl = (cfg.backend == "opencl" || cfg.backend == "both" || cfg.backend == "all");
     const bool want_vulkan = (cfg.backend == "vulkan" || cfg.backend == "all");
 
-    std::vector<ComputeBackend*> active_backends;
-    if (want_cpu) {
-        active_backends.push_back(cpu_backend.get());
-    }
-    if (want_opencl) {
-        if (opencl_backend && opencl_backend->is_available()) {
-            active_backends.push_back(opencl_backend.get());
+    std::vector<BenchExecTarget> active_targets;
+    if (exec_mode == ExecutionMode::Hybrid) {
+        ComputeBackend* gpu = nullptr;
+        if (cfg.backend == "vulkan") {
+            if (!vulkan_backend || !vulkan_backend->is_available()) {
+                std::cerr << "Vulkan backend requested but unavailable.\n";
+                return 1;
+            }
+            gpu = vulkan_backend.get();
         } else if (cfg.backend == "opencl") {
-            std::cerr << "OpenCL backend requested but unavailable: "
-                      << (opencl_backend ? opencl_backend->unavailability_reason() : "null") << "\n";
+            if (!opencl_backend || !opencl_backend->is_available()) {
+                std::cerr << "OpenCL backend requested but unavailable.\n";
+                return 1;
+            }
+            gpu = opencl_backend.get();
+        } else if (cfg.backend != "cpu") {
+            if (vulkan_backend && vulkan_backend->is_available()) {
+                gpu = vulkan_backend.get();
+            } else if (opencl_backend && opencl_backend->is_available()) {
+                gpu = opencl_backend.get();
+            }
+        }
+        ComputeBackend* primary = gpu ? gpu : cpu_backend.get();
+        active_targets.push_back({
+            gpu ? ("Hybrid (" + gpu->name() + "+CPU)") : "Hybrid (CPU fallback)",
+            primary, cpu_backend.get(), gpu, ExecutionMode::Hybrid, cfg.hybrid_threshold_ms
+        });
+    } else if (exec_mode == ExecutionMode::CPU) {
+        active_targets.push_back({
+            cpu_backend->name(), cpu_backend.get(), cpu_backend.get(), nullptr,
+            ExecutionMode::CPU, cfg.hybrid_threshold_ms
+        });
+    } else if (exec_mode == ExecutionMode::GPU) {
+        if (want_opencl && opencl_backend && opencl_backend->is_available()) {
+            active_targets.push_back({
+                opencl_backend->name(), opencl_backend.get(), cpu_backend.get(), opencl_backend.get(),
+                ExecutionMode::GPU, cfg.hybrid_threshold_ms
+            });
+        } else if (cfg.backend == "opencl") {
+            std::cerr << "OpenCL backend requested but unavailable.\n";
             return 1;
         }
-    }
-    if (want_vulkan) {
-        if (vulkan_backend && vulkan_backend->is_available()) {
-            active_backends.push_back(vulkan_backend.get());
+        if (want_vulkan && vulkan_backend && vulkan_backend->is_available()) {
+            active_targets.push_back({
+                vulkan_backend->name(), vulkan_backend.get(), cpu_backend.get(), vulkan_backend.get(),
+                ExecutionMode::GPU, cfg.hybrid_threshold_ms
+            });
         } else if (cfg.backend == "vulkan") {
-            std::cerr << "Vulkan backend requested but unavailable: "
-                      << (vulkan_backend ? vulkan_backend->unavailability_reason() : "null") << "\n";
+            std::cerr << "Vulkan backend requested but unavailable.\n";
             return 1;
         }
+    } else {
+        if (want_cpu) {
+            active_targets.push_back({
+                cpu_backend->name(), cpu_backend.get(), cpu_backend.get(), nullptr,
+                ExecutionMode::Auto, cfg.hybrid_threshold_ms
+            });
+        }
+        if (want_opencl) {
+            if (opencl_backend && opencl_backend->is_available()) {
+                active_targets.push_back({
+                    opencl_backend->name(), opencl_backend.get(), cpu_backend.get(), opencl_backend.get(),
+                    ExecutionMode::Auto, cfg.hybrid_threshold_ms
+                });
+            } else if (cfg.backend == "opencl") {
+                std::cerr << "OpenCL backend requested but unavailable: "
+                          << (opencl_backend ? opencl_backend->unavailability_reason() : "null") << "\n";
+                return 1;
+            }
+        }
+        if (want_vulkan) {
+            if (vulkan_backend && vulkan_backend->is_available()) {
+                active_targets.push_back({
+                    vulkan_backend->name(), vulkan_backend.get(), cpu_backend.get(), vulkan_backend.get(),
+                    ExecutionMode::Auto, cfg.hybrid_threshold_ms
+                });
+            } else if (cfg.backend == "vulkan") {
+                std::cerr << "Vulkan backend requested but unavailable: "
+                          << (vulkan_backend ? vulkan_backend->unavailability_reason() : "null") << "\n";
+                return 1;
+            }
+        }
     }
-    if (active_backends.empty()) {
+
+    if (active_targets.empty()) {
         std::cerr << "No active compute backends available to benchmark.\n";
         return 1;
     }
@@ -926,24 +1747,25 @@ int main(int argc, char** argv) {
     // === Table 1 & Table 5: Cold vs Warm Cache, Resolution Tiers, and Segmented Critical Path ===
     std::vector<TierResult> tier_results;
     std::vector<PhaseProfileRow> phase_rows;
-    for (ComputeBackend* backend : active_backends) {
-        const bool is_cpu = (backend->type() == BackendType::CPU);
+    for (const auto& target : active_targets) {
+        const bool is_cpu = (target.mode == ExecutionMode::CPU) ||
+                            (target.mode == ExecutionMode::Auto && target.primary->type() == BackendType::CPU);
         const bool large_full = (static_cast<int64_t>(cfg.full_w) * static_cast<int64_t>(cfg.full_h) >= 16000000LL);
         const int32_t full_iters = (is_cpu && large_full) ? 1 : cfg.iters;
 
         tier_results.push_back(benchmark_tier(
-            *backend, preview_src,
+            target, preview_src,
             "Preview (" + std::to_string(cfg.preview_w) + "x" + std::to_string(cfg.preview_h) + ")",
             Rect{}, cfg.tile_size, cfg.iters, true, &phase_rows));
 
         tier_results.push_back(benchmark_tier(
-            *backend, full_src,
+            target, full_src,
             "100% ROI (" + std::to_string(cfg.roi_w) + "x" + std::to_string(cfg.roi_h) + " on " +
                 std::to_string(cfg.full_w) + "x" + std::to_string(cfg.full_h) + ")",
             roi_rect, cfg.tile_size, cfg.iters, false, &phase_rows));
 
         tier_results.push_back(benchmark_tier(
-            *backend, full_src,
+            target, full_src,
             "Full Export (" + std::to_string(cfg.full_w) + "x" + std::to_string(cfg.full_h) + ")",
             Rect{}, cfg.tile_size, full_iters, false, &phase_rows));
     }
@@ -957,44 +1779,46 @@ int main(int argc, char** argv) {
         std::vector<ScalingRow> rows;
     };
     std::vector<BackendScaling> scaling_results;
-    for (ComputeBackend* backend : active_backends) {
+    for (const auto& target : active_targets) {
         scaling_results.push_back(
-            {backend->name(), benchmark_scaling_curve(*backend, preview_src, cfg.tile_size, cfg.iters)});
+            {target.display_name, benchmark_scaling_curve(target, preview_src, cfg.tile_size, cfg.iters)});
     }
 
     // === Table 3: Incremental Recompute vs Full Recompute ===
     std::vector<IncrementalRow> incremental_results;
-    for (ComputeBackend* backend : active_backends) {
-        if (backend->type() != BackendType::CPU) {
-            auto host_rows = benchmark_incremental(*backend, preview_src, cfg.tile_size, cfg.iters,
+    for (const auto& target : active_targets) {
+        const bool is_cpu = (target.mode == ExecutionMode::CPU) ||
+                            (target.mode == ExecutionMode::Auto && target.primary->type() == BackendType::CPU);
+        if (!is_cpu && target.mode != ExecutionMode::Hybrid) {
+            auto host_rows = benchmark_incremental(target, preview_src, cfg.tile_size, cfg.iters,
                                                    true, " (w/ D2H)");
             incremental_results.insert(incremental_results.end(), host_rows.begin(), host_rows.end());
-            auto dev_rows = benchmark_incremental(*backend, preview_src, cfg.tile_size, cfg.iters,
+            auto dev_rows = benchmark_incremental(target, preview_src, cfg.tile_size, cfg.iters,
                                                   false, " (GPU-Resident)");
             incremental_results.insert(incremental_results.end(), dev_rows.begin(), dev_rows.end());
         } else {
-            auto rows = benchmark_incremental(*backend, preview_src, cfg.tile_size, cfg.iters, true, "");
+            auto rows = benchmark_incremental(target, preview_src, cfg.tile_size, cfg.iters, true, "");
             incremental_results.insert(incremental_results.end(), rows.begin(), rows.end());
         }
     }
 
     // === Table 4: Resource Pooling & GPU Residency Stats ===
     std::vector<PoolResidencyRow> pool_results;
-    for (ComputeBackend* backend : active_backends) {
-        pool_results.push_back(benchmark_pool_and_residency(*backend, preview_src, cfg.tile_size));
+    for (const auto& target : active_targets) {
+        pool_results.push_back(benchmark_pool_and_residency(target, preview_src, cfg.tile_size));
     }
 
     // === Table 6: P1.5 Operator Fusion Benchmark ===
     std::vector<FusionRow> fusion_results;
-    for (ComputeBackend* backend : active_backends) {
-        auto frows = benchmark_fusion(*backend, preview_src, cfg.tile_size, cfg.iters);
+    for (const auto& target : active_targets) {
+        auto frows = benchmark_fusion(target, preview_src, cfg.tile_size, cfg.iters);
         fusion_results.insert(fusion_results.end(), frows.begin(), frows.end());
     }
 
     // === Table 7: P3 Batch Processing, L1/L2 Prefetch, Preemption & Resource Watermarks ===
     std::vector<BatchWatermarkRow> batch_results;
-    for (ComputeBackend* backend : active_backends) {
-        batch_results.push_back(benchmark_batch_and_watermarks(*backend, cfg.tile_size));
+    for (const auto& target : active_targets) {
+        batch_results.push_back(benchmark_batch_and_watermarks(*target.primary, cfg.tile_size));
     }
 
     // === Format Markdown Report ===

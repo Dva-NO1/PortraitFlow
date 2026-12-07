@@ -11,7 +11,7 @@ extern "C" {
 #endif
 
 /**
- * PortraitFlow Embeddable C11 ABI (v1.0.1)
+ * PortraitFlow Embeddable C11 ABI (v1.1.0)
  *
  * Thread-Safety & Lifetime Contract:
  *  - Global read-only queries (`pf_version_string`, `pf_version_numbers`,
@@ -72,6 +72,15 @@ typedef enum pf_backend_kind_t {
     PF_BACKEND_VULKAN = 3
 } pf_backend_kind_t;
 
+typedef enum pf_execution_mode_t {
+    PF_EXECUTION_MODE_AUTO = 0,
+    PF_EXECUTION_MODE_CPU = 1,
+    PF_EXECUTION_MODE_GPU = 2,
+    PF_EXECUTION_MODE_HYBRID = 3
+} pf_execution_mode_t;
+
+PF_API const char* pf_execution_mode_name(pf_execution_mode_t mode);
+
 /**
  * Custom aligned host memory allocator hook.
  * Every non-null pointer returned by `alloc(user_data, size, alignment)` will be
@@ -111,6 +120,8 @@ typedef struct pf_context_options_t {
     void* log_user_data;
     pf_progress_fn progress_fn;
     void* progress_user_data;
+    pf_execution_mode_t execution_mode; /* 0 = PF_EXECUTION_MODE_AUTO (v1.0.1 default) */
+    float hybrid_min_benefit_ms;        /* 0.0f = default (1.5ms), < 0.0f = bypass (0ms), > 0.0f = custom ms */
 } pf_context_options_t;
 
 PF_API void pf_context_options_init(pf_context_options_t* opts);
@@ -242,6 +253,8 @@ typedef struct pf_process_options_t {
     pf_rect_t roi;               /* empty (width <= 0 || height <= 0) = full image (preview_mode == 0) */
     int32_t tile_size;           /* < 0 = use context default, 0 = full-frame, > 0 = tile size */
     int enable_fusion;           /* < 0 = use context default, 0 = off, > 0 = on */
+    pf_execution_mode_t execution_mode; /* 0 = PF_EXECUTION_MODE_AUTO (inherit context mode) */
+    float hybrid_min_benefit_ms;        /* 0.0f = inherit context threshold, < 0.0f = bypass (0ms), > 0.0f = custom ms */
 } pf_process_options_t;
 
 typedef struct pf_process_stats_t {
@@ -254,7 +267,27 @@ typedef struct pf_process_stats_t {
     uint32_t nodes_fused;
 } pf_process_stats_t;
 
+typedef struct pf_hybrid_stats_t {
+    uint32_t struct_size;
+    pf_execution_mode_t requested_mode;
+    pf_execution_mode_t effective_mode;
+    int used_fallback;
+    uint32_t total_tiles;
+    uint32_t cpu_tiles;
+    uint32_t gpu_tiles;
+    uint32_t work_queue_pops;
+    double predicted_single_ms;
+    double predicted_hybrid_ms;
+    double predicted_benefit_ms;
+    double threshold_ms;
+    double cpu_worker_ms;
+    double gpu_worker_ms;
+    double coord_sync_ms;
+    char fallback_reason[128];
+} pf_hybrid_stats_t;
+
 PF_API void pf_process_options_init(pf_process_options_t* opts);
+PF_API void pf_hybrid_stats_init(pf_hybrid_stats_t* stats);
 
 /**
  * Executes the loaded session graph on `input` and writes the result to `output`.
@@ -272,6 +305,7 @@ PF_API pf_status_t pf_context_process(pf_context_t* ctx,
                                       const pf_process_options_t* opts);
 
 PF_API pf_status_t pf_context_last_stats(const pf_context_t* ctx, pf_process_stats_t* out_stats);
+PF_API pf_status_t pf_context_last_hybrid_stats(const pf_context_t* ctx, pf_hybrid_stats_t* out_stats);
 
 #ifdef __cplusplus
 }

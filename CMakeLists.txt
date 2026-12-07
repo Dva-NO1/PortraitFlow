@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(PortraitFlow VERSION 1.0.1 LANGUAGES C CXX)
+project(PortraitFlow VERSION 1.1.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -34,6 +34,7 @@ set(PORTRAITFLOW_CORE_SOURCES
     src/core/thread_pool.cpp
     src/core/image_utils.cpp
     src/graph/graph.cpp
+    src/graph/hybrid_executor.cpp
     src/graph/tiling.cpp
     src/graph/pipeline.cpp
     src/backend/cpu_backend.cpp
@@ -329,6 +330,7 @@ if(PORTRAITFLOW_BUILD_TESTS)
         tests/test_operators_backends.cpp
         tests/test_p2_full_pipeline.cpp
         tests/test_p3_pipeline.cpp
+        tests/test_hybrid_execution.cpp
     )
     target_link_libraries(portraitflow_tests PRIVATE PortraitFlow::PortraitFlow)
     add_test(NAME PortraitFlowUnitTests COMMAND portraitflow_tests)

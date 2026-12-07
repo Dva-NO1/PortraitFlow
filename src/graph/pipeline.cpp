@@ -462,12 +462,7 @@ bool PortraitSession::set_effect_enabled(size_t effect_index, bool enabled) {
     return pipeline_.graph.set_enabled(pipeline_.effect_ids[effect_index], enabled);
 }
 
-ConstImagePtr PortraitSession::render_export(ComputeBackend& backend, HostBufferPool& host_pool,
-                                             int32_t tile_size, bool ensure_host,
-                                             ExecutionStats* stats, bool enable_fusion) {
-    if (!full_source_) {
-        return nullptr;
-    }
+void PortraitSession::activate_full_source() {
     if (using_preview_source_) {
         if (auto src_node = std::dynamic_pointer_cast<SourceNode>(pipeline_.graph.get_node(pipeline_.source_id))) {
             src_node->set_image(full_source_);
@@ -475,47 +470,9 @@ ConstImagePtr PortraitSession::render_export(ComputeBackend& backend, HostBuffer
         }
         using_preview_source_ = false;
     }
-
-    ExecuteOptions opts;
-    opts.tile_size = tile_size;
-    opts.roi = Rect{};
-    opts.resolution_scale = 1.0f;
-    opts.ensure_host_output = ensure_host;
-    opts.enable_fusion = enable_fusion;
-    return pipeline_.graph.execute(pipeline_.output_id, pipeline_.output_port, backend, host_pool, opts, stats);
 }
 
-ConstImagePtr PortraitSession::render_roi(const Rect& roi, ComputeBackend& backend, HostBufferPool& host_pool,
-                                          int32_t tile_size, bool ensure_host,
-                                          ExecutionStats* stats, bool enable_fusion) {
-    if (!full_source_) {
-        return nullptr;
-    }
-    if (using_preview_source_) {
-        if (auto src_node = std::dynamic_pointer_cast<SourceNode>(pipeline_.graph.get_node(pipeline_.source_id))) {
-            src_node->set_image(full_source_);
-            pipeline_.graph.invalidate_node(pipeline_.source_id);
-        }
-        using_preview_source_ = false;
-    }
-
-    ExecuteOptions opts;
-    opts.tile_size = tile_size;
-    opts.roi = roi;
-    opts.resolution_scale = 1.0f;
-    opts.ensure_host_output = ensure_host;
-    opts.enable_fusion = enable_fusion;
-    return pipeline_.graph.execute(pipeline_.output_id, pipeline_.output_port, backend, host_pool, opts, stats);
-}
-
-ConstImagePtr PortraitSession::render_preview(int32_t preview_width, int32_t preview_height,
-                                              ComputeBackend& backend, HostBufferPool& host_pool,
-                                              int32_t tile_size, bool ensure_host,
-                                              ExecutionStats* stats, bool enable_fusion) {
-    if (!full_source_ || preview_width <= 0 || preview_height <= 0) {
-        return nullptr;
-    }
-
+void PortraitSession::activate_preview_source(int32_t preview_width, int32_t preview_height) {
     bool source_changed = false;
     if (!cached_preview_source_ || cached_preview_w_ != preview_width || cached_preview_h_ != preview_height) {
         if (preview_width == full_source_->width() && preview_height == full_source_->height()) {
@@ -535,6 +492,50 @@ ConstImagePtr PortraitSession::render_preview(int32_t preview_width, int32_t pre
         }
         using_preview_source_ = true;
     }
+}
+
+ConstImagePtr PortraitSession::render_export(ComputeBackend& backend, HostBufferPool& host_pool,
+                                             int32_t tile_size, bool ensure_host,
+                                             ExecutionStats* stats, bool enable_fusion) {
+    if (!full_source_) {
+        return nullptr;
+    }
+    activate_full_source();
+
+    ExecuteOptions opts;
+    opts.tile_size = tile_size;
+    opts.roi = Rect{};
+    opts.resolution_scale = 1.0f;
+    opts.ensure_host_output = ensure_host;
+    opts.enable_fusion = enable_fusion;
+    return pipeline_.graph.execute(pipeline_.output_id, pipeline_.output_port, backend, host_pool, opts, stats);
+}
+
+ConstImagePtr PortraitSession::render_roi(const Rect& roi, ComputeBackend& backend, HostBufferPool& host_pool,
+                                          int32_t tile_size, bool ensure_host,
+                                          ExecutionStats* stats, bool enable_fusion) {
+    if (!full_source_) {
+        return nullptr;
+    }
+    activate_full_source();
+
+    ExecuteOptions opts;
+    opts.tile_size = tile_size;
+    opts.roi = roi;
+    opts.resolution_scale = 1.0f;
+    opts.ensure_host_output = ensure_host;
+    opts.enable_fusion = enable_fusion;
+    return pipeline_.graph.execute(pipeline_.output_id, pipeline_.output_port, backend, host_pool, opts, stats);
+}
+
+ConstImagePtr PortraitSession::render_preview(int32_t preview_width, int32_t preview_height,
+                                              ComputeBackend& backend, HostBufferPool& host_pool,
+                                              int32_t tile_size, bool ensure_host,
+                                              ExecutionStats* stats, bool enable_fusion) {
+    if (!full_source_ || preview_width <= 0 || preview_height <= 0) {
+        return nullptr;
+    }
+    activate_preview_source(preview_width, preview_height);
 
     ExecuteOptions opts;
     opts.tile_size = tile_size;
@@ -544,6 +545,88 @@ ConstImagePtr PortraitSession::render_preview(int32_t preview_width, int32_t pre
     opts.ensure_host_output = ensure_host;
     opts.enable_fusion = enable_fusion;
     return pipeline_.graph.execute(pipeline_.output_id, pipeline_.output_port, backend, host_pool, opts, stats);
+}
+
+ConstImagePtr PortraitSession::render_export_with_mode(ComputeBackend& cpu_backend,
+                                                       ComputeBackend* gpu_backend,
+                                                       HostBufferPool& host_pool,
+                                                       int32_t tile_size,
+                                                       ExecutionMode mode,
+                                                       float hybrid_min_benefit_ms,
+                                                       bool ensure_host,
+                                                       ExecutionStats* stats,
+                                                       bool enable_fusion) {
+    if (!full_source_) {
+        return nullptr;
+    }
+    activate_full_source();
+
+    ExecuteOptions opts;
+    opts.tile_size = tile_size;
+    opts.roi = Rect{};
+    opts.resolution_scale = 1.0f;
+    opts.ensure_host_output = ensure_host;
+    opts.enable_fusion = enable_fusion;
+    opts.execution_mode = mode;
+    opts.hybrid_min_benefit_ms = hybrid_min_benefit_ms;
+    return pipeline_.graph.execute_hybrid(
+        pipeline_.output_id, pipeline_.output_port, cpu_backend, gpu_backend, host_pool, opts, stats);
+}
+
+ConstImagePtr PortraitSession::render_roi_with_mode(const Rect& roi,
+                                                    ComputeBackend& cpu_backend,
+                                                    ComputeBackend* gpu_backend,
+                                                    HostBufferPool& host_pool,
+                                                    int32_t tile_size,
+                                                    ExecutionMode mode,
+                                                    float hybrid_min_benefit_ms,
+                                                    bool ensure_host,
+                                                    ExecutionStats* stats,
+                                                    bool enable_fusion) {
+    if (!full_source_) {
+        return nullptr;
+    }
+    activate_full_source();
+
+    ExecuteOptions opts;
+    opts.tile_size = tile_size;
+    opts.roi = roi;
+    opts.resolution_scale = 1.0f;
+    opts.ensure_host_output = ensure_host;
+    opts.enable_fusion = enable_fusion;
+    opts.execution_mode = mode;
+    opts.hybrid_min_benefit_ms = hybrid_min_benefit_ms;
+    return pipeline_.graph.execute_hybrid(
+        pipeline_.output_id, pipeline_.output_port, cpu_backend, gpu_backend, host_pool, opts, stats);
+}
+
+ConstImagePtr PortraitSession::render_preview_with_mode(int32_t preview_width,
+                                                        int32_t preview_height,
+                                                        ComputeBackend& cpu_backend,
+                                                        ComputeBackend* gpu_backend,
+                                                        HostBufferPool& host_pool,
+                                                        int32_t tile_size,
+                                                        ExecutionMode mode,
+                                                        float hybrid_min_benefit_ms,
+                                                        bool ensure_host,
+                                                        ExecutionStats* stats,
+                                                        bool enable_fusion) {
+    if (!full_source_ || preview_width <= 0 || preview_height <= 0) {
+        return nullptr;
+    }
+    activate_preview_source(preview_width, preview_height);
+
+    ExecuteOptions opts;
+    opts.tile_size = tile_size;
+    opts.roi = Rect{};
+    opts.resolution_scale =
+        static_cast<float>(preview_width) / static_cast<float>(std::max<int32_t>(1, full_source_->width()));
+    opts.ensure_host_output = ensure_host;
+    opts.enable_fusion = enable_fusion;
+    opts.execution_mode = mode;
+    opts.hybrid_min_benefit_ms = hybrid_min_benefit_ms;
+    return pipeline_.graph.execute_hybrid(
+        pipeline_.output_id, pipeline_.output_port, cpu_backend, gpu_backend, host_pool, opts, stats);
 }
 
 }  // namespace portraitflow

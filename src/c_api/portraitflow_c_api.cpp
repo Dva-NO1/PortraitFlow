@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -106,6 +107,33 @@ pf_backend_kind_t from_cpp_backend(BackendType type) {
         case BackendType::Vulkan: return PF_BACKEND_VULKAN;
     }
     return PF_BACKEND_CPU;
+}
+
+bool is_valid_execution_mode(pf_execution_mode_t mode) {
+    return mode == PF_EXECUTION_MODE_AUTO ||
+           mode == PF_EXECUTION_MODE_CPU ||
+           mode == PF_EXECUTION_MODE_GPU ||
+           mode == PF_EXECUTION_MODE_HYBRID;
+}
+
+ExecutionMode to_cpp_execution_mode(pf_execution_mode_t mode) {
+    switch (mode) {
+        case PF_EXECUTION_MODE_AUTO: return ExecutionMode::Auto;
+        case PF_EXECUTION_MODE_CPU: return ExecutionMode::CPU;
+        case PF_EXECUTION_MODE_GPU: return ExecutionMode::GPU;
+        case PF_EXECUTION_MODE_HYBRID: return ExecutionMode::Hybrid;
+    }
+    return ExecutionMode::Auto;
+}
+
+pf_execution_mode_t from_cpp_execution_mode(ExecutionMode mode) {
+    switch (mode) {
+        case ExecutionMode::Auto: return PF_EXECUTION_MODE_AUTO;
+        case ExecutionMode::CPU: return PF_EXECUTION_MODE_CPU;
+        case ExecutionMode::GPU: return PF_EXECUTION_MODE_GPU;
+        case ExecutionMode::Hybrid: return PF_EXECUTION_MODE_HYBRID;
+    }
+    return PF_EXECUTION_MODE_AUTO;
 }
 
 HostAllocator to_cpp_allocator(const pf_allocator_t& raw) {
@@ -273,7 +301,14 @@ struct pf_context_t {
           cpu_threads(opts.cpu_threads),
           default_tile_size(opts.tile_size),
           default_enable_fusion(opts.enable_fusion != 0),
-          host_pool(allocator) {}
+          default_execution_mode(opts.execution_mode),
+          default_hybrid_min_benefit_ms(opts.hybrid_min_benefit_ms),
+          host_pool(allocator) {
+        std::memset(&last_hybrid_stats, 0, sizeof(last_hybrid_stats));
+        last_hybrid_stats.struct_size = static_cast<uint32_t>(sizeof(last_hybrid_stats));
+        last_hybrid_stats.requested_mode = PF_EXECUTION_MODE_AUTO;
+        last_hybrid_stats.effective_mode = PF_EXECUTION_MODE_AUTO;
+    }
 
     HostAllocator allocator;
     pf_log_fn log_fn = nullptr;
@@ -286,10 +321,14 @@ struct pf_context_t {
     uint32_t cpu_threads = 0;
     int32_t default_tile_size = 256;
     bool default_enable_fusion = false;
+    pf_execution_mode_t default_execution_mode = PF_EXECUTION_MODE_AUTO;
+    float default_hybrid_min_benefit_ms = 0.0f;
+    bool gpu_probe_attempted = false;
 
-    // Declared BEFORE backend, session, and cached_source so host_pool outlives all pooled buffers.
+    // Declared BEFORE backends, session, and cached_source so host_pool outlives all pooled buffers.
     HostBufferPool host_pool;
-    std::unique_ptr<ComputeBackend> backend;
+    std::unique_ptr<ComputeBackend> cpu_backend;
+    std::unique_ptr<ComputeBackend> gpu_backend;
     std::unique_ptr<PortraitSession> session;
     SessionDocumentMetadata session_meta;
 
@@ -305,6 +344,7 @@ struct pf_context_t {
     std::string last_error;
     std::string backend_info_str;
     pf_process_stats_t last_stats{};
+    pf_hybrid_stats_t last_hybrid_stats{};
 };
 
 namespace {
@@ -395,70 +435,49 @@ SessionDocumentMetadata build_effective_meta(const pf_context_t& ctx) {
     return meta;
 }
 
-std::unique_ptr<ComputeBackend> create_requested_backend(pf_backend_kind_t requested,
-                                                         uint32_t cpu_threads,
-                                                         std::string& out_error) {
-    auto try_gpu = [](BackendType type, std::string& reason) -> std::unique_ptr<ComputeBackend> {
-        try {
-            auto b = create_backend(type, 0);
-            if (b && b->is_available()) {
-                return b;
-            }
-            if (b) {
-                reason = b->unavailability_reason();
-            }
-        } catch (const std::exception& e) {
-            reason = e.what();
-        } catch (...) {
-            reason = "Unknown backend initialization failure";
-        }
-        return nullptr;
-    };
-
-    switch (requested) {
-        case PF_BACKEND_CPU: {
-            auto b = create_backend(BackendType::CPU, cpu_threads);
-            if (!b || !b->is_available()) {
-                out_error = b ? b->unavailability_reason() : "CPU backend unavailable";
-                return nullptr;
-            }
+std::unique_ptr<ComputeBackend> create_cpu_backend_checked(uint32_t cpu_threads,
+                                                            std::string& out_error) {
+    try {
+        auto b = create_backend(BackendType::CPU, cpu_threads);
+        if (b && b->is_available()) {
             return b;
         }
-        case PF_BACKEND_OPENCL: {
-            std::string reason;
-            auto b = try_gpu(BackendType::OpenCL, reason);
-            if (!b) {
-                out_error = reason.empty() ? "OpenCL backend unavailable" : reason;
-                return nullptr;
-            }
-            return b;
-        }
-        case PF_BACKEND_VULKAN: {
-            std::string reason;
-            auto b = try_gpu(BackendType::Vulkan, reason);
-            if (!b) {
-                out_error = reason.empty() ? "Vulkan backend unavailable" : reason;
-                return nullptr;
-            }
-            return b;
-        }
-        case PF_BACKEND_AUTO: {
-            std::string unused;
-            if (auto vk = try_gpu(BackendType::Vulkan, unused)) {
-                return vk;
-            }
-            if (auto cl = try_gpu(BackendType::OpenCL, unused)) {
-                return cl;
-            }
-            auto cpu = create_backend(BackendType::CPU, cpu_threads);
-            if (!cpu || !cpu->is_available()) {
-                out_error = cpu ? cpu->unavailability_reason() : "No compute backend available";
-                return nullptr;
-            }
-            return cpu;
-        }
+        out_error = b ? b->unavailability_reason() : "CPU backend unavailable";
+    } catch (const std::exception& e) {
+        out_error = e.what();
+    } catch (...) {
+        out_error = "Unknown CPU backend initialization failure";
     }
-    out_error = "Invalid backend kind";
+    return nullptr;
+}
+
+std::unique_ptr<ComputeBackend> try_gpu_backend(BackendType type, std::string& out_reason) {
+    try {
+        auto b = create_backend(type, 0);
+        if (b && b->is_available()) {
+            return b;
+        }
+        if (b) {
+            out_reason = b->unavailability_reason();
+        }
+    } catch (const std::exception& e) {
+        out_reason = e.what();
+    } catch (...) {
+        out_reason = "Unknown GPU backend initialization failure";
+    }
+    return nullptr;
+}
+
+std::unique_ptr<ComputeBackend> try_auto_gpu_backend(std::string& out_reason) {
+    std::string vk_reason;
+    if (auto vk = try_gpu_backend(BackendType::Vulkan, vk_reason)) {
+        return vk;
+    }
+    std::string cl_reason;
+    if (auto cl = try_gpu_backend(BackendType::OpenCL, cl_reason)) {
+        return cl;
+    }
+    out_reason = vk_reason.empty() ? cl_reason : vk_reason;
     return nullptr;
 }
 
@@ -484,6 +503,16 @@ PF_API void pf_version_numbers(int* major, int* minor, int* patch) {
 
 PF_API uint32_t pf_abi_version(void) {
     return PORTRAITFLOW_ABI_VERSION;
+}
+
+PF_API const char* pf_execution_mode_name(pf_execution_mode_t mode) {
+    switch (mode) {
+        case PF_EXECUTION_MODE_AUTO: return "AUTO";
+        case PF_EXECUTION_MODE_CPU: return "CPU";
+        case PF_EXECUTION_MODE_GPU: return "GPU";
+        case PF_EXECUTION_MODE_HYBRID: return "HYBRID";
+    }
+    return "UNKNOWN";
 }
 
 PF_API const char* pf_status_name(pf_status_t status) {
@@ -533,8 +562,15 @@ PF_API pf_status_t pf_context_create(const pf_context_options_t* opts, pf_contex
         *out_ctx = nullptr;
     }
 
-    pf_log_fn log_fn = opts ? opts->log_fn : nullptr;
-    void* log_ud = opts ? opts->log_user_data : nullptr;
+    constexpr uint32_t kCtxOptsV101Size =
+        static_cast<uint32_t>(offsetof(pf_context_options_t, execution_mode));
+
+    pf_log_fn log_fn = nullptr;
+    void* log_ud = nullptr;
+    if (opts != nullptr && opts->struct_size >= kCtxOptsV101Size) {
+        log_fn = opts->log_fn;
+        log_ud = opts->log_user_data;
+    }
 
     if (out_ctx == nullptr) {
         log_with(log_fn, log_ud, PF_LOG_ERROR, "pf_context_create: out_ctx is null");
@@ -542,54 +578,136 @@ PF_API pf_status_t pf_context_create(const pf_context_options_t* opts, pf_contex
     }
 
     pf_context_options_t effective_opts;
+    pf_context_options_init(&effective_opts);
     if (opts != nullptr) {
-        if (opts->struct_size != sizeof(pf_context_options_t)) {
+        if (opts->struct_size < kCtxOptsV101Size ||
+            opts->struct_size > sizeof(pf_context_options_t)) {
             log_with(log_fn, log_ud, PF_LOG_ERROR,
                      "pf_context_create: invalid options struct_size");
             return PF_STATUS_INVALID_ARGUMENT;
         }
-        if (opts->tile_size < 0) {
-            log_with(log_fn, log_ud, PF_LOG_ERROR,
-                     "pf_context_create: tile_size must be >= 0");
-            return PF_STATUS_INVALID_ARGUMENT;
-        }
-        if ((opts->allocator.alloc != nullptr) != (opts->allocator.free != nullptr)) {
-            log_with(log_fn, log_ud, PF_LOG_ERROR,
-                     "pf_context_create: custom allocator must provide both alloc and free");
-            return PF_STATUS_INVALID_ARGUMENT;
-        }
-        if (opts->backend != PF_BACKEND_AUTO &&
-            opts->backend != PF_BACKEND_CPU &&
-            opts->backend != PF_BACKEND_OPENCL &&
-            opts->backend != PF_BACKEND_VULKAN) {
-            log_with(log_fn, log_ud, PF_LOG_ERROR,
-                     "pf_context_create: invalid backend kind");
-            return PF_STATUS_INVALID_ARGUMENT;
-        }
-        effective_opts = *opts;
-    } else {
-        pf_context_options_init(&effective_opts);
+        std::memcpy(&effective_opts, opts, opts->struct_size);
+        effective_opts.struct_size = static_cast<uint32_t>(sizeof(effective_opts));
+    }
+
+    log_fn = effective_opts.log_fn;
+    log_ud = effective_opts.log_user_data;
+
+    if (effective_opts.tile_size < 0) {
+        log_with(log_fn, log_ud, PF_LOG_ERROR,
+                 "pf_context_create: tile_size must be >= 0");
+        return PF_STATUS_INVALID_ARGUMENT;
+    }
+    if ((effective_opts.allocator.alloc != nullptr) != (effective_opts.allocator.free != nullptr)) {
+        log_with(log_fn, log_ud, PF_LOG_ERROR,
+                 "pf_context_create: custom allocator must provide both alloc and free");
+        return PF_STATUS_INVALID_ARGUMENT;
+    }
+    if (effective_opts.backend != PF_BACKEND_AUTO &&
+        effective_opts.backend != PF_BACKEND_CPU &&
+        effective_opts.backend != PF_BACKEND_OPENCL &&
+        effective_opts.backend != PF_BACKEND_VULKAN) {
+        log_with(log_fn, log_ud, PF_LOG_ERROR,
+                 "pf_context_create: invalid backend kind");
+        return PF_STATUS_INVALID_ARGUMENT;
+    }
+    if (!is_valid_execution_mode(effective_opts.execution_mode)) {
+        log_with(log_fn, log_ud, PF_LOG_ERROR,
+                 "pf_context_create: invalid execution_mode");
+        return PF_STATUS_INVALID_ARGUMENT;
+    }
+    if (std::isnan(effective_opts.hybrid_min_benefit_ms)) {
+        log_with(log_fn, log_ud, PF_LOG_ERROR,
+                 "pf_context_create: hybrid_min_benefit_ms must not be NaN");
+        return PF_STATUS_INVALID_ARGUMENT;
     }
 
     try {
-        std::string backend_err;
-        auto backend = create_requested_backend(
-            effective_opts.backend, effective_opts.cpu_threads, backend_err);
-        if (!backend) {
+        std::string cpu_err;
+        auto cpu_backend = create_cpu_backend_checked(effective_opts.cpu_threads, cpu_err);
+        if (!cpu_backend) {
             log_with(log_fn, log_ud, PF_LOG_ERROR,
-                     "pf_context_create: " + backend_err);
+                     "pf_context_create: " + cpu_err);
+            return PF_STATUS_BACKEND_UNAVAILABLE;
+        }
+
+        std::unique_ptr<ComputeBackend> gpu_backend;
+        std::string gpu_err;
+        bool gpu_probed = false;
+
+        if (effective_opts.backend == PF_BACKEND_OPENCL) {
+            gpu_probed = true;
+            gpu_backend = try_gpu_backend(BackendType::OpenCL, gpu_err);
+            if (!gpu_backend) {
+                log_with(log_fn, log_ud, PF_LOG_ERROR,
+                         "pf_context_create: " +
+                             (gpu_err.empty() ? std::string("OpenCL backend unavailable") : gpu_err));
+                return PF_STATUS_BACKEND_UNAVAILABLE;
+            }
+        } else if (effective_opts.backend == PF_BACKEND_VULKAN) {
+            gpu_probed = true;
+            gpu_backend = try_gpu_backend(BackendType::Vulkan, gpu_err);
+            if (!gpu_backend) {
+                log_with(log_fn, log_ud, PF_LOG_ERROR,
+                         "pf_context_create: " +
+                             (gpu_err.empty() ? std::string("Vulkan backend unavailable") : gpu_err));
+                return PF_STATUS_BACKEND_UNAVAILABLE;
+            }
+        } else if (effective_opts.backend == PF_BACKEND_CPU) {
+            gpu_probed = true;
+        } else if (effective_opts.execution_mode != PF_EXECUTION_MODE_CPU) {
+            gpu_probed = true;
+            gpu_backend = try_auto_gpu_backend(gpu_err);
+        }
+
+        if (effective_opts.execution_mode == PF_EXECUTION_MODE_GPU &&
+            (!gpu_backend || !gpu_backend->is_available())) {
+            log_with(log_fn, log_ud, PF_LOG_ERROR,
+                     "pf_context_create: PF_EXECUTION_MODE_GPU requested but GPU backend is unavailable" +
+                         (gpu_err.empty() ? std::string() : (": " + gpu_err)));
             return PF_STATUS_BACKEND_UNAVAILABLE;
         }
 
         auto ctx = std::make_unique<pf_context_t>(effective_opts);
-        ctx->active_backend = from_cpp_backend(backend->type());
-        ctx->backend_info_str = backend->name() + ": " + backend->device_info();
-        ctx->backend = std::move(backend);
+        ctx->gpu_probe_attempted = gpu_probed;
+        ctx->cpu_backend = std::move(cpu_backend);
+        ctx->gpu_backend = std::move(gpu_backend);
+
+        const bool has_gpu = (ctx->gpu_backend && ctx->gpu_backend->is_available());
+        if (effective_opts.execution_mode == PF_EXECUTION_MODE_CPU) {
+            ctx->active_backend = PF_BACKEND_CPU;
+            ctx->backend_info_str =
+                ctx->cpu_backend->name() + ": " + ctx->cpu_backend->device_info();
+        } else if (effective_opts.execution_mode == PF_EXECUTION_MODE_HYBRID) {
+            if (has_gpu) {
+                ctx->active_backend = from_cpp_backend(ctx->gpu_backend->type());
+                ctx->backend_info_str = "Hybrid (" + ctx->cpu_backend->name() + " + " +
+                                        ctx->gpu_backend->name() + ": " +
+                                        ctx->gpu_backend->device_info() + ")";
+            } else {
+                ctx->active_backend = PF_BACKEND_CPU;
+                ctx->backend_info_str = ctx->cpu_backend->name() + ": " +
+                                        ctx->cpu_backend->device_info() +
+                                        " (hybrid CPU fallback)";
+            }
+        } else {
+            if (has_gpu) {
+                ctx->active_backend = from_cpp_backend(ctx->gpu_backend->type());
+                ctx->backend_info_str =
+                    ctx->gpu_backend->name() + ": " + ctx->gpu_backend->device_info();
+            } else {
+                ctx->active_backend = PF_BACKEND_CPU;
+                ctx->backend_info_str =
+                    ctx->cpu_backend->name() + ": " + ctx->cpu_backend->device_info();
+            }
+        }
+
         ctx->session_meta.engine_version = PORTRAITFLOW_VERSION_STRING;
 
         std::ostringstream oss;
         oss << "Created PortraitFlow context v" << PORTRAITFLOW_VERSION_STRING
             << " [backend=" << ctx->backend_info_str
+            << ", mode=" << pf_execution_mode_name(ctx->default_execution_mode)
             << ", tile_size=" << ctx->default_tile_size
             << ", fusion=" << (ctx->default_enable_fusion ? "on" : "off")
             << ", custom_alloc=" << (ctx->allocator.is_custom() ? "yes" : "no") << "]";
@@ -1083,6 +1201,16 @@ PF_API void pf_process_options_init(pf_process_options_t* opts) {
     opts->enable_fusion = -1;
 }
 
+PF_API void pf_hybrid_stats_init(pf_hybrid_stats_t* stats) {
+    if (stats == nullptr) {
+        return;
+    }
+    std::memset(stats, 0, sizeof(*stats));
+    stats->struct_size = static_cast<uint32_t>(sizeof(*stats));
+    stats->requested_mode = PF_EXECUTION_MODE_AUTO;
+    stats->effective_mode = PF_EXECUTION_MODE_AUTO;
+}
+
 PF_API pf_status_t pf_context_process(pf_context_t* ctx,
                                       const pf_image_view_t* input,
                                       const pf_image_mut_view_t* output,
@@ -1090,7 +1218,7 @@ PF_API pf_status_t pf_context_process(pf_context_t* ctx,
     if (ctx == nullptr) {
         return PF_STATUS_INVALID_ARGUMENT;
     }
-    if (!ctx->session || !ctx->backend) {
+    if (!ctx->session || !ctx->cpu_backend) {
         return set_error(ctx, PF_STATUS_INVALID_STATE, "No session or preset graph loaded");
     }
     if (input == nullptr || output == nullptr) {
@@ -1133,15 +1261,28 @@ PF_API pf_status_t pf_context_process(pf_context_t* ctx,
                          "stride_bytes is smaller than tightly packed row size");
     }
 
+    constexpr uint32_t kProcOptsV101Size =
+        static_cast<uint32_t>(offsetof(pf_process_options_t, execution_mode));
+
     pf_process_options_t eff_opts;
+    pf_process_options_init(&eff_opts);
     if (opts != nullptr) {
-        if (opts->struct_size != sizeof(pf_process_options_t)) {
+        if (opts->struct_size < kProcOptsV101Size ||
+            opts->struct_size > sizeof(pf_process_options_t)) {
             return set_error(ctx, PF_STATUS_INVALID_ARGUMENT,
                              "Invalid pf_process_options_t struct_size");
         }
-        eff_opts = *opts;
-    } else {
-        pf_process_options_init(&eff_opts);
+        std::memcpy(&eff_opts, opts, opts->struct_size);
+        eff_opts.struct_size = static_cast<uint32_t>(sizeof(eff_opts));
+    }
+
+    if (!is_valid_execution_mode(eff_opts.execution_mode)) {
+        return set_error(ctx, PF_STATUS_INVALID_ARGUMENT,
+                         "Invalid execution_mode in pf_process_options_t");
+    }
+    if (std::isnan(eff_opts.hybrid_min_benefit_ms)) {
+        return set_error(ctx, PF_STATUS_INVALID_ARGUMENT,
+                         "hybrid_min_benefit_ms must not be NaN");
     }
 
     const bool preview_mode = (eff_opts.preview_mode != 0);
@@ -1183,8 +1324,32 @@ PF_API pf_status_t pf_context_process(pf_context_t* ctx,
         (eff_opts.tile_size < 0) ? ctx->default_tile_size : eff_opts.tile_size;
     const bool enable_fusion =
         (eff_opts.enable_fusion < 0) ? ctx->default_enable_fusion : (eff_opts.enable_fusion != 0);
+    const pf_execution_mode_t effective_mode =
+        (eff_opts.execution_mode != PF_EXECUTION_MODE_AUTO)
+            ? eff_opts.execution_mode
+            : ctx->default_execution_mode;
+    const float effective_min_benefit_ms =
+        (eff_opts.hybrid_min_benefit_ms != 0.0f)
+            ? eff_opts.hybrid_min_benefit_ms
+            : ctx->default_hybrid_min_benefit_ms;
 
     try {
+        if ((effective_mode == PF_EXECUTION_MODE_GPU ||
+             effective_mode == PF_EXECUTION_MODE_HYBRID) &&
+            ctx->requested_backend == PF_BACKEND_AUTO &&
+            !ctx->gpu_backend &&
+            !ctx->gpu_probe_attempted) {
+            ctx->gpu_probe_attempted = true;
+            std::string unused_gpu_err;
+            ctx->gpu_backend = try_auto_gpu_backend(unused_gpu_err);
+        }
+
+        if (effective_mode == PF_EXECUTION_MODE_GPU &&
+            (!ctx->gpu_backend || !ctx->gpu_backend->is_available())) {
+            return set_error(ctx, PF_STATUS_BACKEND_UNAVAILABLE,
+                             "PF_EXECUTION_MODE_GPU requested but no GPU backend is available");
+        }
+
         if (!report_progress(ctx, 0.0f, "start")) {
             return PF_STATUS_CANCELLED;
         }
@@ -1238,23 +1403,32 @@ PF_API pf_status_t pf_context_process(pf_context_t* ctx,
             return PF_STATUS_CANCELLED;
         }
 
+        const ExecutionMode cpp_mode = to_cpp_execution_mode(effective_mode);
+        ComputeBackend* gpu_ptr =
+            (ctx->gpu_backend && ctx->gpu_backend->is_available())
+                ? ctx->gpu_backend.get()
+                : nullptr;
+
         ExecutionStats exec_stats;
         ConstImagePtr rendered;
         if (preview_mode) {
-            rendered = ctx->session->render_preview(
+            rendered = ctx->session->render_preview_with_mode(
                 output->width, output->height,
-                *ctx->backend, ctx->host_pool,
-                tile_size, true, &exec_stats, enable_fusion);
+                *ctx->cpu_backend, gpu_ptr, ctx->host_pool,
+                tile_size, cpp_mode, effective_min_benefit_ms,
+                true, &exec_stats, enable_fusion);
         } else if (has_roi) {
             const Rect roi_rect{
                 eff_opts.roi.x, eff_opts.roi.y, eff_opts.roi.width, eff_opts.roi.height};
-            rendered = ctx->session->render_roi(
-                roi_rect, *ctx->backend, ctx->host_pool,
-                tile_size, true, &exec_stats, enable_fusion);
+            rendered = ctx->session->render_roi_with_mode(
+                roi_rect, *ctx->cpu_backend, gpu_ptr, ctx->host_pool,
+                tile_size, cpp_mode, effective_min_benefit_ms,
+                true, &exec_stats, enable_fusion);
         } else {
-            rendered = ctx->session->render_export(
-                *ctx->backend, ctx->host_pool,
-                tile_size, true, &exec_stats, enable_fusion);
+            rendered = ctx->session->render_export_with_mode(
+                *ctx->cpu_backend, gpu_ptr, ctx->host_pool,
+                tile_size, cpp_mode, effective_min_benefit_ms,
+                true, &exec_stats, enable_fusion);
         }
 
         if (!rendered || !rendered->has_host_memory()) {
@@ -1311,10 +1485,38 @@ PF_API pf_status_t pf_context_process(pf_context_t* ctx,
         ctx->last_stats.fused_passes = exec_stats.fused_passes;
         ctx->last_stats.nodes_fused = exec_stats.nodes_fused;
 
+        pf_hybrid_stats_init(&ctx->last_hybrid_stats);
+        ctx->last_hybrid_stats.requested_mode =
+            from_cpp_execution_mode(exec_stats.hybrid.requested_mode);
+        ctx->last_hybrid_stats.effective_mode =
+            from_cpp_execution_mode(exec_stats.hybrid.effective_mode);
+        ctx->last_hybrid_stats.used_fallback = exec_stats.hybrid.used_fallback ? 1 : 0;
+        ctx->last_hybrid_stats.total_tiles = exec_stats.hybrid.total_tiles;
+        ctx->last_hybrid_stats.cpu_tiles = exec_stats.hybrid.cpu_tiles;
+        ctx->last_hybrid_stats.gpu_tiles = exec_stats.hybrid.gpu_tiles;
+        ctx->last_hybrid_stats.work_queue_pops = exec_stats.hybrid.work_queue_pops;
+        ctx->last_hybrid_stats.predicted_single_ms = exec_stats.hybrid.predicted_single_ms;
+        ctx->last_hybrid_stats.predicted_hybrid_ms = exec_stats.hybrid.predicted_hybrid_ms;
+        ctx->last_hybrid_stats.predicted_benefit_ms = exec_stats.hybrid.predicted_benefit_ms;
+        ctx->last_hybrid_stats.threshold_ms = exec_stats.hybrid.threshold_ms;
+        ctx->last_hybrid_stats.cpu_worker_ms = exec_stats.hybrid.cpu_worker_ms;
+        ctx->last_hybrid_stats.gpu_worker_ms = exec_stats.hybrid.gpu_worker_ms;
+        ctx->last_hybrid_stats.coord_sync_ms = exec_stats.hybrid.coord_sync_ms;
+        if (!exec_stats.hybrid.fallback_reason.empty()) {
+            const size_t max_copy = sizeof(ctx->last_hybrid_stats.fallback_reason) - 1u;
+            const size_t copy_len =
+                std::min(max_copy, exec_stats.hybrid.fallback_reason.size());
+            std::memcpy(ctx->last_hybrid_stats.fallback_reason,
+                        exec_stats.hybrid.fallback_reason.data(),
+                        copy_len);
+            ctx->last_hybrid_stats.fallback_reason[copy_len] = '\0';
+        }
+
         std::ostringstream log_oss;
         log_oss << "Processed " << input->width << "x" << input->height
                 << " -> " << output->width << "x" << output->height
                 << " [mode=" << (preview_mode ? "preview" : (has_roi ? "roi" : "full"))
+                << ", exec=" << pf_execution_mode_name(ctx->last_hybrid_stats.effective_mode)
                 << ", cached_input=" << (input_matches ? "hit" : "miss")
                 << ", executed=" << exec_stats.nodes_executed
                 << ", cached_nodes=" << exec_stats.nodes_cached
@@ -1337,6 +1539,23 @@ PF_API pf_status_t pf_context_last_stats(const pf_context_t* ctx, pf_process_sta
         return PF_STATUS_INVALID_ARGUMENT;
     }
     *out_stats = ctx->last_stats;
+    return PF_STATUS_OK;
+}
+
+PF_API pf_status_t pf_context_last_hybrid_stats(const pf_context_t* ctx,
+                                                pf_hybrid_stats_t* out_stats) {
+    if (ctx == nullptr || out_stats == nullptr) {
+        return PF_STATUS_INVALID_ARGUMENT;
+    }
+    if (out_stats->struct_size != 0u &&
+        out_stats->struct_size != sizeof(pf_hybrid_stats_t)) {
+        return PF_STATUS_INVALID_ARGUMENT;
+    }
+    if (out_stats->struct_size == 0u) {
+        pf_hybrid_stats_init(out_stats);
+    }
+    *out_stats = ctx->last_hybrid_stats;
+    out_stats->struct_size = static_cast<uint32_t>(sizeof(*out_stats));
     return PF_STATUS_OK;
 }
 

@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cmath>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -375,15 +376,15 @@ bool active_pixels_differ(const std::vector<uint8_t>& a,
 // ============================================================================
 void test_version_and_abi() {
     PF_CHECK(PORTRAITFLOW_VERSION_MAJOR == 1);
-    PF_CHECK(PORTRAITFLOW_VERSION_MINOR == 0);
-    PF_CHECK(PORTRAITFLOW_VERSION_PATCH == 1);
-    PF_CHECK(std::strcmp(PORTRAITFLOW_VERSION_STRING, "1.0.1") == 0);
+    PF_CHECK(PORTRAITFLOW_VERSION_MINOR == 1);
+    PF_CHECK(PORTRAITFLOW_VERSION_PATCH == 0);
+    PF_CHECK(std::strcmp(PORTRAITFLOW_VERSION_STRING, "1.1.0") == 0);
     PF_CHECK(PORTRAITFLOW_ABI_VERSION == 1U);
 
-    PF_CHECK(std::strcmp(pf_version_string(), "1.0.1") == 0);
+    PF_CHECK(std::strcmp(pf_version_string(), "1.1.0") == 0);
     int maj = -1, min = -1, pat = -1;
     pf_version_numbers(&maj, &min, &pat);
-    PF_CHECK(maj == 1 && min == 0 && pat == 1);
+    PF_CHECK(maj == 1 && min == 1 && pat == 0);
     pf_version_numbers(nullptr, nullptr, nullptr);
     int only_maj = 0;
     pf_version_numbers(&only_maj, nullptr, nullptr);
@@ -395,12 +396,18 @@ void test_version_and_abi() {
     PF_CHECK(std::strcmp(pf_status_name(PF_STATUS_PARSE_ERROR), "PARSE_ERROR") == 0);
     PF_CHECK(std::strcmp(pf_status_name(PF_STATUS_CANCELLED), "CANCELLED") == 0);
 
-    PF_CHECK(pf::version_string() == "1.0.1");
+    PF_CHECK(std::strcmp(pf_execution_mode_name(PF_EXECUTION_MODE_AUTO), "AUTO") == 0);
+    PF_CHECK(std::strcmp(pf_execution_mode_name(PF_EXECUTION_MODE_CPU), "CPU") == 0);
+    PF_CHECK(std::strcmp(pf_execution_mode_name(PF_EXECUTION_MODE_GPU), "GPU") == 0);
+    PF_CHECK(std::strcmp(pf_execution_mode_name(PF_EXECUTION_MODE_HYBRID), "HYBRID") == 0);
+
+    PF_CHECK(pf::version_string() == "1.1.0");
     int cpp_maj = 0, cpp_min = 0, cpp_pat = 0;
     pf::version_numbers(cpp_maj, cpp_min, cpp_pat);
-    PF_CHECK(cpp_maj == 1 && cpp_min == 0 && cpp_pat == 1);
+    PF_CHECK(cpp_maj == 1 && cpp_min == 1 && cpp_pat == 0);
     PF_CHECK(pf::abi_version() == 1U);
     PF_CHECK(std::string(pf::status_name(pf::Status::NotFound)) == "NOT_FOUND");
+    PF_CHECK(std::string(pf::execution_mode_name(pf::ExecutionMode::Hybrid)) == "HYBRID");
 }
 
 // ============================================================================
@@ -1102,6 +1109,368 @@ void test_cpp_raii_wrapper() {
     PF_CHECK(c3.handle() == nullptr);
 }
 
+// ============================================================================
+// h) Strict v1.0.1 binary ABI backward compatibility
+// ============================================================================
+void test_v101_abi_backward_compatibility() {
+    constexpr size_t kV101CtxSize = offsetof(pf_context_options_t, execution_mode);
+    constexpr size_t kV101ProcSize = offsetof(pf_process_options_t, execution_mode);
+    static_assert(offsetof(pf_context_options_t, execution_mode) > 0u,
+                  "execution_mode must follow v1.0.1 fields");
+    static_assert(offsetof(pf_process_options_t, execution_mode) > 0u,
+                  "execution_mode must follow v1.0.1 fields");
+    PF_CHECK(sizeof(pf_context_options_t) > kV101CtxSize);
+    PF_CHECK(sizeof(pf_process_options_t) > kV101ProcSize);
+
+    // Simulate a v1.0.1 binary caller whose struct ends at `execution_mode`
+    // and whose tail bytes after `struct_size` contain arbitrary garbage.
+    pf_context_options_t v101_ctx_opts;
+    pf_context_options_init(&v101_ctx_opts);
+    v101_ctx_opts.struct_size = static_cast<uint32_t>(kV101CtxSize);
+    v101_ctx_opts.backend = PF_BACKEND_CPU;
+    v101_ctx_opts.tile_size = 64;
+    v101_ctx_opts.execution_mode = static_cast<pf_execution_mode_t>(999);
+    v101_ctx_opts.hybrid_min_benefit_ms = 987.5f;
+
+    pf_context_t* ctx = nullptr;
+    PF_CHECK(pf_context_create(&v101_ctx_opts, &ctx) == PF_STATUS_OK);
+    PF_CHECK(ctx != nullptr);
+    PF_CHECK(pf_context_load_preset_graph(ctx, PF_PRESET_P15_TEXTURE, 3u, 1, 0) == PF_STATUS_OK);
+
+    // Invalid smaller or larger struct_size values must still be rejected.
+    pf_context_options_t too_small = v101_ctx_opts;
+    too_small.struct_size = static_cast<uint32_t>(kV101CtxSize - 4u);
+    pf_context_t* bad_ctx = nullptr;
+    PF_CHECK(pf_context_create(&too_small, &bad_ctx) == PF_STATUS_INVALID_ARGUMENT);
+    PF_CHECK(bad_ctx == nullptr);
+
+    pf_context_options_t too_large = v101_ctx_opts;
+    too_large.struct_size = static_cast<uint32_t>(sizeof(pf_context_options_t) + 4u);
+    PF_CHECK(pf_context_create(&too_large, &bad_ctx) == PF_STATUS_INVALID_ARGUMENT);
+    PF_CHECK(bad_ctx == nullptr);
+
+    constexpr int32_t kW = 128;
+    constexpr int32_t kH = 96;
+    const auto in_buf = make_synthetic_image(kW, kH, PF_PIXEL_FORMAT_RGBA8_UNORM, 0u, 9u, 0xA5u);
+    std::vector<uint8_t> out_buf(static_cast<size_t>(kW) * static_cast<size_t>(kH) * 4u, 0u);
+    const pf_image_view_t in_view{
+        in_buf.data(), kW, kH, 0u, PF_PIXEL_FORMAT_RGBA8_UNORM, PF_COLOR_SPACE_SRGB};
+    const pf_image_mut_view_t out_view{
+        out_buf.data(), kW, kH, 0u, PF_PIXEL_FORMAT_RGBA8_UNORM, PF_COLOR_SPACE_SRGB};
+
+    pf_process_options_t v101_proc_opts;
+    pf_process_options_init(&v101_proc_opts);
+    v101_proc_opts.struct_size = static_cast<uint32_t>(kV101ProcSize);
+    v101_proc_opts.tile_size = 64;
+    v101_proc_opts.execution_mode = static_cast<pf_execution_mode_t>(999);
+    v101_proc_opts.hybrid_min_benefit_ms = 555.0f;
+
+    PF_CHECK(pf_context_process(ctx, &in_view, &out_view, &v101_proc_opts) == PF_STATUS_OK);
+    PF_CHECK(active_pixels_differ(in_buf, out_buf, kW, kH, PF_PIXEL_FORMAT_RGBA8_UNORM,
+                                  static_cast<size_t>(kW) * 4u));
+
+    pf_process_options_t bad_proc = v101_proc_opts;
+    bad_proc.struct_size = static_cast<uint32_t>(kV101ProcSize - 4u);
+    PF_CHECK(pf_context_process(ctx, &in_view, &out_view, &bad_proc) == PF_STATUS_INVALID_ARGUMENT);
+
+    // pf_context_last_hybrid_stats must accept struct_size == 0 and sizeof(pf_hybrid_stats_t),
+    // and reject invalid small non-zero struct_size values.
+    pf_hybrid_stats_t hs_zero{};
+    hs_zero.struct_size = 0u;
+    PF_CHECK(pf_context_last_hybrid_stats(ctx, &hs_zero) == PF_STATUS_OK);
+    PF_CHECK(hs_zero.struct_size == sizeof(pf_hybrid_stats_t));
+    PF_CHECK(hs_zero.requested_mode == PF_EXECUTION_MODE_AUTO);
+
+    pf_hybrid_stats_t hs_init;
+    pf_hybrid_stats_init(&hs_init);
+    PF_CHECK(hs_init.struct_size == sizeof(pf_hybrid_stats_t));
+    PF_CHECK(pf_context_last_hybrid_stats(ctx, &hs_init) == PF_STATUS_OK);
+    PF_CHECK(hs_init.requested_mode == PF_EXECUTION_MODE_AUTO);
+    PF_CHECK(hs_init.effective_mode == PF_EXECUTION_MODE_CPU);
+
+    pf_hybrid_stats_t hs_bad{};
+    hs_bad.struct_size = 4u;
+    PF_CHECK(pf_context_last_hybrid_stats(ctx, &hs_bad) == PF_STATUS_INVALID_ARGUMENT);
+    PF_CHECK(pf_context_last_hybrid_stats(ctx, nullptr) == PF_STATUS_INVALID_ARGUMENT);
+    PF_CHECK(pf_context_last_hybrid_stats(nullptr, &hs_init) == PF_STATUS_INVALID_ARGUMENT);
+
+    pf_context_destroy(ctx);
+}
+
+// ============================================================================
+// i) Context-level & per-call CPU / GPU / HYBRID modes + parity
+// ============================================================================
+void test_execution_modes_and_parity() {
+    constexpr int32_t kW = 768;
+    constexpr int32_t kH = 512;
+    constexpr int32_t kTileSize = 128;
+
+    const auto in_rgba32f = make_synthetic_image(kW, kH, PF_PIXEL_FORMAT_RGBA32F, 0u, 17u, 0xA5u);
+    const pf_image_view_t in_view{
+        in_rgba32f.data(), kW, kH, 0u, PF_PIXEL_FORMAT_RGBA32F, PF_COLOR_SPACE_LINEAR_SRGB};
+
+    auto max_diff_rgba32f = [](const std::vector<uint8_t>& a_bytes,
+                               const std::vector<uint8_t>& b_bytes) -> float {
+        const size_t n_floats = a_bytes.size() / sizeof(float);
+        const auto* a = reinterpret_cast<const float*>(a_bytes.data());
+        const auto* b = reinterpret_cast<const float*>(b_bytes.data());
+        float mx = 0.0f;
+        for (size_t i = 0; i < n_floats; ++i) {
+            mx = std::max(mx, std::fabs(a[i] - b[i]));
+        }
+        return mx;
+    };
+
+    const size_t out_bytes = static_cast<size_t>(kW) * static_cast<size_t>(kH) * 16u;
+
+    // 1. C API context-level CPU run.
+    std::vector<uint8_t> c_cpu_out(out_bytes, 0u);
+    {
+        pf_context_options_t opts;
+        pf_context_options_init(&opts);
+        opts.backend = PF_BACKEND_AUTO;
+        opts.tile_size = kTileSize;
+        opts.execution_mode = PF_EXECUTION_MODE_CPU;
+
+        pf_context_t* ctx = nullptr;
+        PF_CHECK(pf_context_create(&opts, &ctx) == PF_STATUS_OK);
+        PF_CHECK(pf_context_load_preset_graph(ctx, PF_PRESET_P2_PORTRAIT, 6u, 1, 1) == PF_STATUS_OK);
+
+        const pf_image_mut_view_t out_view{
+            c_cpu_out.data(), kW, kH, 0u, PF_PIXEL_FORMAT_RGBA32F, PF_COLOR_SPACE_LINEAR_SRGB};
+        PF_CHECK(pf_context_process(ctx, &in_view, &out_view, nullptr) == PF_STATUS_OK);
+
+        pf_hybrid_stats_t hs;
+        pf_hybrid_stats_init(&hs);
+        PF_CHECK(pf_context_last_hybrid_stats(ctx, &hs) == PF_STATUS_OK);
+        PF_CHECK(hs.requested_mode == PF_EXECUTION_MODE_CPU);
+        PF_CHECK(hs.effective_mode == PF_EXECUTION_MODE_CPU);
+        PF_CHECK(hs.total_tiles == 24u);
+        PF_CHECK(hs.cpu_tiles == 24u && hs.gpu_tiles == 0u);
+        pf_context_destroy(ctx);
+    }
+
+    // Check whether a GPU backend is available on this host.
+    bool gpu_available = false;
+    {
+        pf_context_options_t probe_opts;
+        pf_context_options_init(&probe_opts);
+        probe_opts.backend = PF_BACKEND_AUTO;
+        probe_opts.execution_mode = PF_EXECUTION_MODE_GPU;
+        pf_context_t* probe_ctx = nullptr;
+        const pf_status_t pst = pf_context_create(&probe_opts, &probe_ctx);
+        if (pst == PF_STATUS_OK && probe_ctx != nullptr) {
+            gpu_available = true;
+            pf_context_destroy(probe_ctx);
+        } else {
+            PF_CHECK(pst == PF_STATUS_BACKEND_UNAVAILABLE);
+        }
+    }
+
+    if (gpu_available) {
+        // 2. C API context-level GPU & HYBRID runs.
+        std::vector<uint8_t> c_gpu_out(out_bytes, 0u);
+        {
+            pf_context_options_t opts;
+            pf_context_options_init(&opts);
+            opts.backend = PF_BACKEND_AUTO;
+            opts.tile_size = kTileSize;
+            opts.execution_mode = PF_EXECUTION_MODE_GPU;
+
+            pf_context_t* ctx = nullptr;
+            PF_CHECK(pf_context_create(&opts, &ctx) == PF_STATUS_OK);
+            PF_CHECK(pf_context_load_preset_graph(ctx, PF_PRESET_P2_PORTRAIT, 6u, 1, 1) == PF_STATUS_OK);
+
+            const pf_image_mut_view_t out_view{
+                c_gpu_out.data(), kW, kH, 0u, PF_PIXEL_FORMAT_RGBA32F, PF_COLOR_SPACE_LINEAR_SRGB};
+            PF_CHECK(pf_context_process(ctx, &in_view, &out_view, nullptr) == PF_STATUS_OK);
+
+            pf_hybrid_stats_t hs;
+            pf_hybrid_stats_init(&hs);
+            PF_CHECK(pf_context_last_hybrid_stats(ctx, &hs) == PF_STATUS_OK);
+            PF_CHECK(hs.requested_mode == PF_EXECUTION_MODE_GPU);
+            PF_CHECK(hs.effective_mode == PF_EXECUTION_MODE_GPU);
+            PF_CHECK(hs.total_tiles == 24u);
+            PF_CHECK(hs.gpu_tiles == 24u && hs.cpu_tiles == 0u);
+            pf_context_destroy(ctx);
+        }
+
+        std::vector<uint8_t> c_hyb_out(out_bytes, 0u);
+        {
+            pf_context_options_t opts;
+            pf_context_options_init(&opts);
+            opts.backend = PF_BACKEND_AUTO;
+            opts.tile_size = kTileSize;
+            opts.execution_mode = PF_EXECUTION_MODE_HYBRID;
+            opts.hybrid_min_benefit_ms = -1.0f;
+
+            pf_context_t* ctx = nullptr;
+            PF_CHECK(pf_context_create(&opts, &ctx) == PF_STATUS_OK);
+            PF_CHECK(pf_context_load_preset_graph(ctx, PF_PRESET_P2_PORTRAIT, 6u, 1, 1) == PF_STATUS_OK);
+
+            const pf_image_mut_view_t out_view{
+                c_hyb_out.data(), kW, kH, 0u, PF_PIXEL_FORMAT_RGBA32F, PF_COLOR_SPACE_LINEAR_SRGB};
+            PF_CHECK(pf_context_process(ctx, &in_view, &out_view, nullptr) == PF_STATUS_OK);
+
+            pf_hybrid_stats_t hs;
+            pf_hybrid_stats_init(&hs);
+            PF_CHECK(pf_context_last_hybrid_stats(ctx, &hs) == PF_STATUS_OK);
+            PF_CHECK(hs.requested_mode == PF_EXECUTION_MODE_HYBRID);
+            PF_CHECK(hs.effective_mode == PF_EXECUTION_MODE_HYBRID);
+            PF_CHECK(hs.used_fallback == 0);
+            PF_CHECK(hs.total_tiles == 24u);
+            PF_CHECK(hs.cpu_tiles > 0u && hs.gpu_tiles > 0u);
+            PF_CHECK(hs.cpu_tiles + hs.gpu_tiles == hs.total_tiles);
+            pf_context_destroy(ctx);
+        }
+
+        PF_CHECK(max_diff_rgba32f(c_cpu_out, c_gpu_out) < 1e-3f);
+        PF_CHECK(max_diff_rgba32f(c_cpu_out, c_hyb_out) < 1e-3f);
+        PF_CHECK(max_diff_rgba32f(c_gpu_out, c_hyb_out) < 1e-3f);
+
+        // 3. C++ RAII per-call ProcessOptions::execution_mode override on a single Context.
+        pf::ContextOptions cpp_opts;
+        cpp_opts.backend = pf::BackendKind::Auto;
+        cpp_opts.tile_size = kTileSize;
+        cpp_opts.execution_mode = pf::ExecutionMode::Auto;
+        pf::Context cpp_ctx(cpp_opts);
+
+        const pf::ImageView cpp_in{
+            in_rgba32f.data(), kW, kH, 0u, pf::PixelFormat::Rgba32F, pf::ColorSpace::LinearSrgb};
+
+        auto run_per_call = [&](pf::ExecutionMode mode, float threshold_ms, pf::HybridStats& out_hs) {
+            cpp_ctx.load_preset_graph(pf::PresetKind::P2Portrait, 6u, true, true);
+            std::vector<uint8_t> out(out_bytes, 0u);
+            const pf::ImageMutView cpp_out{
+                out.data(), kW, kH, 0u, pf::PixelFormat::Rgba32F, pf::ColorSpace::LinearSrgb};
+            pf::ProcessOptions po;
+            po.tile_size = kTileSize;
+            po.execution_mode = mode;
+            po.hybrid_min_benefit_ms = threshold_ms;
+            cpp_ctx.process(cpp_in, cpp_out, po);
+            out_hs = cpp_ctx.last_hybrid_stats();
+            return out;
+        };
+
+        pf::HybridStats hs_cpu{}, hs_gpu{}, hs_hyb{};
+        const auto cpp_cpu_out = run_per_call(pf::ExecutionMode::Cpu, 0.0f, hs_cpu);
+        const auto cpp_gpu_out = run_per_call(pf::ExecutionMode::Gpu, 0.0f, hs_gpu);
+        const auto cpp_hyb_out = run_per_call(pf::ExecutionMode::Hybrid, -1.0f, hs_hyb);
+
+        PF_CHECK(hs_cpu.requested_mode == pf::ExecutionMode::Cpu &&
+                 hs_cpu.effective_mode == pf::ExecutionMode::Cpu);
+        PF_CHECK(hs_gpu.requested_mode == pf::ExecutionMode::Gpu &&
+                 hs_gpu.effective_mode == pf::ExecutionMode::Gpu);
+        PF_CHECK(hs_hyb.requested_mode == pf::ExecutionMode::Hybrid &&
+                 hs_hyb.effective_mode == pf::ExecutionMode::Hybrid &&
+                 !hs_hyb.used_fallback && hs_hyb.cpu_tiles > 0u && hs_hyb.gpu_tiles > 0u);
+
+        PF_CHECK(max_diff_rgba32f(c_cpu_out, cpp_cpu_out) < 1e-5f);
+        PF_CHECK(max_diff_rgba32f(c_gpu_out, cpp_gpu_out) < 1e-5f);
+        PF_CHECK(max_diff_rgba32f(cpp_cpu_out, cpp_hyb_out) < 1e-3f);
+        PF_CHECK(max_diff_rgba32f(cpp_gpu_out, cpp_hyb_out) < 1e-3f);
+    } else {
+        // CPU-only host: Hybrid must fall back to CPU cleanly with parity, and explicit GPU must fail.
+        pf::ContextOptions cpp_opts;
+        cpp_opts.backend = pf::BackendKind::Cpu;
+        cpp_opts.tile_size = kTileSize;
+        cpp_opts.execution_mode = pf::ExecutionMode::Hybrid;
+        cpp_opts.hybrid_min_benefit_ms = -1.0f;
+        pf::Context hyb_ctx(cpp_opts);
+        hyb_ctx.load_preset_graph(pf::PresetKind::P2Portrait, 6u, true, true);
+
+        std::vector<uint8_t> hyb_out(out_bytes, 0u);
+        const pf::ImageView cpp_in{
+            in_rgba32f.data(), kW, kH, 0u, pf::PixelFormat::Rgba32F, pf::ColorSpace::LinearSrgb};
+        const pf::ImageMutView cpp_out{
+            hyb_out.data(), kW, kH, 0u, pf::PixelFormat::Rgba32F, pf::ColorSpace::LinearSrgb};
+        hyb_ctx.process(cpp_in, cpp_out);
+
+        const pf::HybridStats hs = hyb_ctx.last_hybrid_stats();
+        PF_CHECK(hs.used_fallback && hs.effective_mode == pf::ExecutionMode::Cpu);
+        PF_CHECK(max_diff_rgba32f(c_cpu_out, hyb_out) < 1e-5f);
+
+        pf::ProcessOptions gpu_po;
+        gpu_po.execution_mode = pf::ExecutionMode::Gpu;
+        hyb_ctx.load_preset_graph(pf::PresetKind::P2Portrait, 6u, true, true);
+        PF_CHECK(hyb_ctx.try_process(cpp_in, cpp_out, gpu_po) == pf::Status::BackendUnavailable);
+    }
+}
+
+// ============================================================================
+// j) Negative-benefit auto-fallback vs concurrent execution via C++ RAII
+// ============================================================================
+void test_hybrid_auto_fallback_and_concurrent_split() {
+    // 1. Small 512x512 buffer with default threshold -> automatic fallback.
+    {
+        constexpr int32_t kSmallW = 512;
+        constexpr int32_t kSmallH = 512;
+        const auto in_buf =
+            make_synthetic_image(kSmallW, kSmallH, PF_PIXEL_FORMAT_RGBA8_UNORM, 0u, 21u, 0xA5u);
+        std::vector<uint8_t> out_buf(
+            static_cast<size_t>(kSmallW) * static_cast<size_t>(kSmallH) * 4u, 0u);
+
+        pf::ContextOptions opts;
+        opts.backend = pf::BackendKind::Auto;
+        opts.tile_size = 128;
+        opts.execution_mode = pf::ExecutionMode::Hybrid;
+        opts.hybrid_min_benefit_ms = 0.0f;  // default 1.5ms benefit threshold
+
+        pf::Context ctx(opts);
+        ctx.load_preset_graph(pf::PresetKind::P15Texture, 3u, true, false);
+        const pf::ImageView in_v{
+            in_buf.data(), kSmallW, kSmallH, 0u, pf::PixelFormat::Rgba8Unorm, pf::ColorSpace::Srgb};
+        const pf::ImageMutView out_v{
+            out_buf.data(), kSmallW, kSmallH, 0u, pf::PixelFormat::Rgba8Unorm, pf::ColorSpace::Srgb};
+        ctx.process(in_v, out_v);
+
+        const pf::HybridStats hs = ctx.last_hybrid_stats();
+        PF_CHECK(hs.requested_mode == pf::ExecutionMode::Hybrid);
+        PF_CHECK(hs.used_fallback);
+        PF_CHECK(!hs.fallback_reason.empty());
+        PF_CHECK(hs.effective_mode == pf::ExecutionMode::Gpu ||
+                 hs.effective_mode == pf::ExecutionMode::Cpu);
+    }
+
+    // 2. Large 1536x1024 buffer with -1.0f threshold -> concurrent CPU+GPU split when GPU available.
+    {
+        constexpr int32_t kLargeW = 1536;
+        constexpr int32_t kLargeH = 1024;
+        const auto in_buf =
+            make_synthetic_image(kLargeW, kLargeH, PF_PIXEL_FORMAT_RGBA8_UNORM, 0u, 33u, 0xA5u);
+        std::vector<uint8_t> out_buf(
+            static_cast<size_t>(kLargeW) * static_cast<size_t>(kLargeH) * 4u, 0u);
+
+        pf::ContextOptions opts;
+        opts.backend = pf::BackendKind::Auto;
+        opts.tile_size = 128;
+        opts.execution_mode = pf::ExecutionMode::Hybrid;
+        opts.hybrid_min_benefit_ms = -1.0f;
+
+        pf::Context ctx(opts);
+        ctx.load_preset_graph(pf::PresetKind::P15Texture, 6u, true, false);
+        const pf::ImageView in_v{
+            in_buf.data(), kLargeW, kLargeH, 0u, pf::PixelFormat::Rgba8Unorm, pf::ColorSpace::Srgb};
+        const pf::ImageMutView out_v{
+            out_buf.data(), kLargeW, kLargeH, 0u, pf::PixelFormat::Rgba8Unorm, pf::ColorSpace::Srgb};
+        ctx.process(in_v, out_v);
+
+        const pf::HybridStats hs = ctx.last_hybrid_stats();
+        PF_CHECK(hs.requested_mode == pf::ExecutionMode::Hybrid);
+        PF_CHECK(hs.total_tiles == 96u);
+        if (ctx.active_backend() != pf::BackendKind::Cpu) {
+            PF_CHECK(!hs.used_fallback);
+            PF_CHECK(hs.effective_mode == pf::ExecutionMode::Hybrid);
+            PF_CHECK(hs.cpu_tiles > 0u && hs.gpu_tiles > 0u);
+            PF_CHECK(hs.cpu_tiles + hs.gpu_tiles == hs.total_tiles);
+            PF_CHECK(hs.work_queue_pops > 0u);
+        } else {
+            PF_CHECK(hs.used_fallback && hs.effective_mode == pf::ExecutionMode::Cpu);
+            PF_CHECK(!hs.fallback_reason.empty());
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1118,6 +1487,9 @@ int main() {
         {"pixel_formats_and_strides", &test_pixel_formats_and_strides},
         {"multi_context_concurrency", &test_multi_context_concurrency},
         {"cpp_raii_wrapper", &test_cpp_raii_wrapper},
+        {"v101_abi_backward_compatibility", &test_v101_abi_backward_compatibility},
+        {"execution_modes_and_parity", &test_execution_modes_and_parity},
+        {"hybrid_auto_fallback_and_concurrent_split", &test_hybrid_auto_fallback_and_concurrent_split},
     };
 
     int failed = 0;

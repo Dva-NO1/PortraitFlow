@@ -69,6 +69,17 @@ enum class BackendKind : int {
     Vulkan = PF_BACKEND_VULKAN
 };
 
+enum class ExecutionMode : int {
+    Auto = PF_EXECUTION_MODE_AUTO,
+    Cpu = PF_EXECUTION_MODE_CPU,
+    Gpu = PF_EXECUTION_MODE_GPU,
+    Hybrid = PF_EXECUTION_MODE_HYBRID
+};
+
+inline const char* execution_mode_name(ExecutionMode mode) noexcept {
+    return pf_execution_mode_name(static_cast<pf_execution_mode_t>(static_cast<int>(mode)));
+}
+
 enum class PresetKind : int {
     P15Texture = PF_PRESET_P15_TEXTURE,
     P2Portrait = PF_PRESET_P2_PORTRAIT
@@ -159,6 +170,8 @@ struct ProcessOptions {
     Rect roi{};
     int32_t tile_size = -1;
     int enable_fusion = -1;
+    ExecutionMode execution_mode = ExecutionMode::Auto;
+    float hybrid_min_benefit_ms = 0.0f;
 
     pf_process_options_t to_c() const noexcept {
         pf_process_options_t opts;
@@ -167,6 +180,8 @@ struct ProcessOptions {
         opts.roi = roi.to_c();
         opts.tile_size = tile_size;
         opts.enable_fusion = enable_fusion;
+        opts.execution_mode = static_cast<pf_execution_mode_t>(static_cast<int>(execution_mode));
+        opts.hybrid_min_benefit_ms = hybrid_min_benefit_ms;
         return opts;
     }
 };
@@ -181,6 +196,24 @@ struct ProcessStats {
     uint32_t nodes_fused = 0;
 };
 
+struct HybridStats {
+    ExecutionMode requested_mode = ExecutionMode::Auto;
+    ExecutionMode effective_mode = ExecutionMode::Auto;
+    bool used_fallback = false;
+    uint32_t total_tiles = 0;
+    uint32_t cpu_tiles = 0;
+    uint32_t gpu_tiles = 0;
+    uint32_t work_queue_pops = 0;
+    double predicted_single_ms = 0.0;
+    double predicted_hybrid_ms = 0.0;
+    double predicted_benefit_ms = 0.0;
+    double threshold_ms = 0.0;
+    double cpu_worker_ms = 0.0;
+    double gpu_worker_ms = 0.0;
+    double coord_sync_ms = 0.0;
+    std::string fallback_reason;
+};
+
 struct ContextOptions {
     BackendKind backend = BackendKind::Auto;
     uint32_t cpu_threads = 0;
@@ -189,6 +222,8 @@ struct ContextOptions {
     pf_allocator_t allocator{nullptr, nullptr, nullptr};
     std::function<void(LogLevel, const char*)> log_callback;
     std::function<bool(float, const char*)> progress_callback;
+    ExecutionMode execution_mode = ExecutionMode::Auto;
+    float hybrid_min_benefit_ms = 0.0f;
 };
 
 /**
@@ -243,6 +278,9 @@ public:
             c_opts.tile_size = opts.tile_size;
             c_opts.enable_fusion = opts.enable_fusion ? 1 : 0;
             c_opts.allocator = opts.allocator;
+            c_opts.execution_mode =
+                static_cast<pf_execution_mode_t>(static_cast<int>(opts.execution_mode));
+            c_opts.hybrid_min_benefit_ms = opts.hybrid_min_benefit_ms;
 
             std::string captured_err;
             cb_state->creation_error = &captured_err;
@@ -334,6 +372,31 @@ public:
             out.nodes_bypassed = raw.nodes_bypassed;
             out.fused_passes = raw.fused_passes;
             out.nodes_fused = raw.nodes_fused;
+        }
+        return out;
+    }
+
+    HybridStats last_hybrid_stats() const {
+        pf_hybrid_stats_t raw;
+        pf_hybrid_stats_init(&raw);
+        HybridStats out{};
+        if (pf_context_last_hybrid_stats(ctx_, &raw) == PF_STATUS_OK) {
+            out.requested_mode = static_cast<ExecutionMode>(static_cast<int>(raw.requested_mode));
+            out.effective_mode = static_cast<ExecutionMode>(static_cast<int>(raw.effective_mode));
+            out.used_fallback = (raw.used_fallback != 0);
+            out.total_tiles = raw.total_tiles;
+            out.cpu_tiles = raw.cpu_tiles;
+            out.gpu_tiles = raw.gpu_tiles;
+            out.work_queue_pops = raw.work_queue_pops;
+            out.predicted_single_ms = raw.predicted_single_ms;
+            out.predicted_hybrid_ms = raw.predicted_hybrid_ms;
+            out.predicted_benefit_ms = raw.predicted_benefit_ms;
+            out.threshold_ms = raw.threshold_ms;
+            out.cpu_worker_ms = raw.cpu_worker_ms;
+            out.gpu_worker_ms = raw.gpu_worker_ms;
+            out.coord_sync_ms = raw.coord_sync_ms;
+            raw.fallback_reason[sizeof(raw.fallback_reason) - 1] = '\0';
+            out.fallback_reason = raw.fallback_reason;
         }
         return out;
     }

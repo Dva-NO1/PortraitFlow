@@ -47,6 +47,12 @@ void test_p3_color_management_and_icc_roundtrip();
 void test_p3_multi_level_cache_and_invalidation();
 void test_p3_priority_async_scheduler_and_batch_pool_watermarks();
 
+// tests/test_hybrid_execution.cpp
+void test_hybrid_three_mode_output_parity();
+void test_hybrid_zero_seam_cross_device_tiling();
+void test_hybrid_dirty_propagation_and_cache_reuse();
+void test_hybrid_threshold_fallback_and_cost_model();
+
 }  // namespace portraitflow_tests
 
 int main() {
@@ -117,6 +123,15 @@ int main() {
          &portraitflow_tests::test_p3_multi_level_cache_and_invalidation},
         {"p3_pipeline/priority_async_scheduler_and_batch_pool_watermarks",
          &portraitflow_tests::test_p3_priority_async_scheduler_and_batch_pool_watermarks},
+
+        {"hybrid/three_mode_output_parity",
+         &portraitflow_tests::test_hybrid_three_mode_output_parity},
+        {"hybrid/zero_seam_cross_device_tiling",
+         &portraitflow_tests::test_hybrid_zero_seam_cross_device_tiling},
+        {"hybrid/dirty_propagation_and_cache_reuse",
+         &portraitflow_tests::test_hybrid_dirty_propagation_and_cache_reuse},
+        {"hybrid/threshold_fallback_and_cost_model",
+         &portraitflow_tests::test_hybrid_threshold_fallback_and_cost_model},
     };
 
     std::cout << "=== PortraitFlow Unit Test Suite (" << tests.size() << " tests) ===\n";

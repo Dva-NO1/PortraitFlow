@@ -1,4 +1,4 @@
-# PortraitFlow（映盒布丁）宿主集成指南（v1.0.1）
+# PortraitFlow（映盒布丁）宿主集成指南（v1.1.0）
 
 本文档面向需要将 **PortraitFlow** 非破坏性人像图像处理引擎嵌入到现有桌面/服务端/插件宿主软件中的 C/C++ 开发者，涵盖构建安装、CMake / `pkg-config` 接入、C11 ABI 与 C++17 RAII 用法、零接管像素视图、宿主回调注入、线程安全契约及二进制兼容规范。
 
@@ -6,16 +6,16 @@
 
 ## 1. 嵌入式架构与隔离边界
 
-从 `v1.0.1` 起，PortraitFlow 提供两层稳定公共接入面：
+自 `v1.0.1` 起（在 `v1.1.0` 中保持 ABI v1 完全向后兼容），PortraitFlow 提供两层稳定公共接入面：
 
 1. **纯 C11 稳定 ABI**（[`include/portraitflow/export.h`](include/portraitflow/export.h) + [`include/portraitflow/c_api.h`](include/portraitflow/c_api.h)）：
    - 仅依赖 `<stddef.h>` 与 `<stdint.h>`，无 C++ 标准库 ABI 暴露，跨编译器（MSVC / Clang / GCC / MinGW）及 FFI（Rust / C# / Python ctypes / Swift 等）二进制安全。
-   - 共享库默认开启隐藏符号可见性（`-fvisibility=hidden` + `VISIBILITY_INLINES_HIDDEN` / Windows `__declspec(dllexport)`），**仅导出 27 个 `PF_API` 函数符号**。
+   - 共享库默认开启隐藏符号可见性（`-fvisibility=hidden` + `VISIBILITY_INLINES_HIDDEN` / Windows `__declspec(dllexport)`），**仅导出 30 个 `PF_API` 函数符号**。
 2. **纯头文件 C++17 RAII 封装**（[`include/portraitflow/embed.hpp`](include/portraitflow/embed.hpp)）：
    - 严格仅包含 `"portraitflow/c_api.h"` 与 C++17 STL 头文件，**不引入任何内部引擎头文件**，不泄露 `ComputeGraph`、`ImageBuffer`、`nlohmann::json` 或第三方库类型。
    - 宿主工程只需配置公开头文件路径 `include/`，严禁依赖或包含仓库 `src/` 目录。
 
-> 完整外部宿主可编译工程参见 [`examples/minimal-host/`](examples/minimal-host/)。
+> 完整外部宿主可编译工程参见基础示例 [`examples/minimal-host/`](examples/minimal-host/) 与三模式混合调度示例 [`examples/hybrid-host/`](examples/hybrid-host/)。
 
 ---
 
@@ -27,7 +27,7 @@
 
 | CMake Target | 别名 / 导入目标 | 输出产物（Windows MSVC / MinGW） | 输出产物（Linux） | 用途 |
 | --- | --- | --- | --- | --- |
-| `portraitflow` | `PortraitFlow::portraitflow` | `PortraitFlow.dll` + `PortraitFlow.lib` / `libPortraitFlow.dll` + `libPortraitFlow.dll.a` | `libPortraitFlow.so.1.0.1`（`SONAME` `1`） | **推荐**宿主动态集成（隔离内部依赖与符号） |
+| `portraitflow` | `PortraitFlow::portraitflow` | `PortraitFlow.dll` + `PortraitFlow.lib` / `libPortraitFlow.dll` + `libPortraitFlow.dll.a` | `libPortraitFlow.so.1.1.0`（`SONAME` `1`） | **推荐**宿主动态集成（隔离内部依赖与符号） |
 | `portraitflow_static` | `PortraitFlow::portraitflow_static`（内部别名 `PortraitFlow::PortraitFlow`） | `PortraitFlowStatic.lib` / `libPortraitFlowStatic.a` | `libPortraitFlowStatic.a` | 内部 CLI/测试或需要静态链接的场景 |
 
 若显式传入 `-DPORTRAITFLOW_BUILD_SHARED=OFF`，则仅生成静态库目标 `PortraitFlow::portraitflow`（输出名为 `PortraitFlow`），且 `PF_API` 自动展开为空（无 `dllimport` 修饰）。
@@ -72,7 +72,7 @@ cmake --install build --prefix /opt/portraitflow
 ├── include/
 │   └── portraitflow/
 │       ├── export.h                        # 版本宏、ABI 版本号、PF_API 导出宏
-│       ├── c_api.h                         # 纯 C11 稳定嵌入接口（27 个 PF_API 函数）
+│       ├── c_api.h                         # 纯 C11 稳定嵌入接口（30 个 PF_API 函数）
 │       ├── embed.hpp                       # C++17 Header-only RAII 封装
 │       └── ...                             # 核心 C++ 头文件
 └── lib/                                    # 部分 Linux 发行版可能为 lib64/
@@ -92,7 +92,11 @@ cmake --install build --prefix /opt/portraitflow
 
 ## 3. 下游工程接入方式
 
-### 3.1 方式一：CMake `find_package(PortraitFlow 1.0)`（推荐）
+### 3.1 方式一：CMake `find_package(PortraitFlow 1.0)` / `find_package(PortraitFlow 1.1)`（推荐）
+
+由于 CMake 包版本校验采用 `SameMajorVersion` 策略：
+- **现有宿主兼容**：使用 `find_package(PortraitFlow 1.0 CONFIG REQUIRED)` 可继续无缝匹配 `v1.1.0` 安装包，无需改动已有工程脚本。
+- **要求 v1.1.0 特性**：若宿主使用三模式调度或混合统计接口（`pf_execution_mode_t`、`pf_hybrid_stats_t`、`embed::ExecutionMode`、`embed::HybridStats`），推荐声明 `find_package(PortraitFlow 1.1 CONFIG REQUIRED)` 以确保不会链接到低于 `1.1.0` 的安装版本（示例工程见 [`examples/hybrid-host/`](examples/hybrid-host/)）。
 
 在宿主项目的 `CMakeLists.txt` 中：
 
@@ -103,7 +107,7 @@ project(my_photo_editor LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-find_package(PortraitFlow 1.0 CONFIG REQUIRED)
+find_package(PortraitFlow 1.1 CONFIG REQUIRED)
 
 add_executable(my_photo_editor main.cpp)
 target_link_libraries(my_photo_editor PRIVATE PortraitFlow::portraitflow)
@@ -114,6 +118,10 @@ target_link_libraries(my_photo_editor PRIVATE PortraitFlow::portraitflow)
 ```powershell
 cmake -S examples/minimal-host -B build-host -G Ninja -DCMAKE_PREFIX_PATH="C:/opt/PortraitFlow"
 cmake --build build-host -j
+
+# 或构建并运行 v1.1.0 三模式 / HYBRID 外部宿主示例：
+cmake -S examples/hybrid-host -B build-hybrid-host -G Ninja -DCMAKE_PREFIX_PATH="C:/opt/PortraitFlow"
+cmake --build build-hybrid-host -j
 ```
 
 > 若宿主希望动态库自动使用 `PORTRAITFLOW_SHARED` 导入宏，无需手动定义任何宏——`PortraitFlow::portraitflow` 的 `INTERFACE_COMPILE_DEFINITIONS` 已自动携带 `PORTRAITFLOW_SHARED`。
@@ -391,11 +399,129 @@ int main(void) {
 
 ---
 
-## 6. 宿主注入钩子（Allocator / Logger / Progress）
+## 6. 三模式执行与 CPU+GPU 混合调度（v1.1.0）
+
+`v1.1.0` 在保留 `v1.0.1` 默认单设备行为不变的前提下，为纯 C11 ABI、C++17 RAII 与核心引擎引入了统一的三模式执行控制（`CPU` / `GPU` / `HYBRID`，默认 `AUTO`）与成本感知的动态分块异构调度器。
+
+### 6.1 执行模式枚举与默认兼容语义
+
+| C 枚举 (`pf_execution_mode_t`) | C++ 枚举 (`embed::ExecutionMode`) | 值 | 行为与兼容说明 |
+| --- | --- | ---: | --- |
+| `PF_EXECUTION_MODE_AUTO` | `ExecutionMode::Auto` | `0` | **默认值**：在 `ContextOptions` 上完全延续 `v1.0.1` 行为（`backend=Auto` 时优先 GPU，无 GPU 回退 CPU）；在 `ProcessOptions` 上表示**继承当前上下文的默认模式** |
+| `PF_EXECUTION_MODE_CPU` | `ExecutionMode::Cpu` | `1` | 强制本次或本上下文仅使用多线程 CPU 后端 |
+| `PF_EXECUTION_MODE_GPU` | `ExecutionMode::Gpu` | `2` | 强制使用 GPU（Vulkan / OpenCL）；若当前上下文受 `backend=CPU` 限制或本机无可用 GPU，在 `pf_context_create` 或 `pf_context_process` 时显式返回 `PF_STATUS_BACKEND_UNAVAILABLE` |
+| `PF_EXECUTION_MODE_HYBRID` | `ExecutionMode::Hybrid` | `3` | 启用成本感知的 CPU+GPU 动态分块并行；若评估收益不足阈值、块数 `< 2`、无可用 GPU 或存在不允许拆分的条件，自动安全回退至最优单设备并记录回退原因 |
+
+- **单上下文按次覆盖**：宿主可创建默认 `Auto` 上下文，再通过 `pf_process_options_t::execution_mode` / `ProcessOptions::execution_mode` 为单次渲染（例如预览走 `Gpu`、大图导出走 `Hybrid` 或 `Cpu`）按需切换模式。若创建上下文时为 `PF_BACKEND_AUTO` + `PF_EXECUTION_MODE_CPU` 而单次调用传入 `GPU`/`HYBRID`，引擎会自动执行惰性 GPU 探测（若系统无 GPU 仍返回 `PF_STATUS_BACKEND_UNAVAILABLE` 或在 `HYBRID` 下回退 CPU）。
+
+### 6.2 成本模型、动态队列与阈值决策规则
+
+1. **动态原子块队列 + Straggler Tail-Guard（无固定比例切分）**：
+   - `HybridExecutor` 在 `TileScheduler` 粒度维护统一原子工作队列，**不使用静态百分比切分**。
+   - **GPU 端**按行自适应拉取同行连续块批次（随剩余任务减少自动收缩至 `1`），最大限度复用显存驻留并合并为更少次连续 `D2H` 回读。
+   - **CPU 端**由独立工作线程并发从队列窃取单块（内部经 `CpuBackend` + 32 px 子块并行执行），并在拉取下一块前执行 **Straggler Tail-Guard** 检查：若预测单块 CPU 耗时大于 GPU 剩余队列预估耗时，CPU 主动停拉，防止慢速 CPU 尾块拖慢整帧完成时间。
+2. **成本模型（实测算子画像先验 + 运行时 EMA 校准）**：
+   - 每个 `ComputeGraph` 实例独占一个 `HybridCostModel`（零全局可变状态），初始参数由实测算子 `ms/MP`、内核启动开销与 H2D/D2H 带宽先验播种（保证首帧冷启动即具备准确门槛判断），并在运行期通过指数移动平均（`observe_execution` / `observe_tile_rate`）随实际硬件性能自动校准。
+3. **`hybrid_min_benefit_ms` 阈值语义（`0.0f` / `< 0.0f` / `> 0.0f`）**：
+   - `HybridCostModel` 分别预测 `T_cpu`、`T_gpu`、`T_single = min(T_cpu, T_gpu)` 与并发总耗时 `T_hybrid_est`，计算净收益 `predicted_benefit_ms = T_single - T_hybrid_est`。
+   - **`0.0f`（默认）**：上下文级使用内置 **`1.5 ms`** 默认净收益门槛（`ExecuteOptions::kDefaultHybridMinBenefitMs`）；调用级 `ProcessOptions::hybrid_min_benefit_ms == 0.0f` 时继承上下文门槛。仅当 `predicted_benefit_ms >= 1.5 ms` 时才并发拆分，否则自动回退至最优单设备（`used_fallback = true`）。
+   - **`< 0.0f`（例如 `-1.0f`）**：**强制 `0.0 ms` 门槛**（绕过净收益门槛检查，只要 GPU 可用、`ensure_host_output == true`、图块数 `>= 2` 且链路无不支持的自定义节点，即强行激活并发 CPU+GPU 拆分，适合压测或确定需要 CPU+GPU 共担的场合）。
+   - **`> 0.0f`（例如 `5.0f`）**：显式指定自定义净收益门槛（单位 ms）；调用级非零值覆盖上下文默认值。
+4. **零拷贝直显路径 `ensure_host_output = false` 单 GPU 规则**：
+   - 核心 C++ 接口（`ExecuteOptions::ensure_host_output = false` 或 `PortraitSession::render_*_with_mode(..., ensure_host=false)`）请求输出保持在 GPU 显存时，若让 CPU 参与计算则必须将 CPU 块经 PCIe 上传回显存，得不偿失。因此 `HybridCostModel` 会强制将其路由至单 GPU（`used_fallback = true`，`fallback_reason = "ensure_host_output=false (device-resident GPU path preferred)"`）。
+   - 注意：C11/C++17 嵌入入口 `pf_context_process` 需向宿主 `pf_image_mut_view_t` 写回主机内存（内部恒定 `ensure_host = true`），因此满足大画幅净收益或 `< 0.0f` 时均可直接触发并发拆分。
+
+### 6.3 何时使用 `HYBRID` vs 单设备（基于实测边界）
+
+根据本机真实基准（[docs/v1.1.0-hybrid-benchmark.md](docs/v1.1.0-hybrid-benchmark.md)，`AMD Ryzen 9 7945HX` 32 线程 + `RTX 5060 Laptop GPU`，`tile_size = 256`）：
+
+- **适合使用 `HYBRID` 的场景**：
+  - **高分辨率主机回读导出（4K `3840x2160` / 33MP `7008x4672`）**：当计算开销与回读传输达到一定量级、特别是 **OpenCL 后端或色彩链路**中 CPU 并发能分担 GPU 队列时，混合调度可带来可观收益。例如实测中：OpenCL 33MP 3 项纹理链 `HYBRID (default)` 为 `101.55 ms`（强制 `100.39 ms`）vs 单 OpenCL GPU `109.15 ms`；OpenCL 33MP 未融合 10 项全算子 `HYBRID (forced)` 为 `959.51 ms` vs 单 GPU `1024.54 ms` / 单 CPU `1603.94 ms`；OpenCL 4K 3 项纹理链 `HYBRID (forced)` `23.40 ms` vs 单 GPU `33.94 ms`；Vulkan 4K 4 项色彩链 `HYBRID (forced)` `20.36 ms` vs 单 GPU `21.25 ms`。
+- **不适合强行拆分（应保留 `AUTO` 或使用默认 `1.5 ms` 门槛自动回退）的场景**：
+  - **小画幅（`<= 1080p`，如 `512x512`、`1920x1280`）或极轻量算子**：例如 `512x512` 3 项纹理链单 Vulkan GPU 仅 `1.11 ms`、4 项色彩链仅 `0.690 ms`；`1920x1280` 3 项纹理链单 GPU 仅 `8.45 ms`。强行拆分（`-1.0f`）会引入线程/同步开销使耗时退化（`512x512` 纹理链 `2.70 ms`），而**默认 `1.5 ms` 门槛会自动识别负收益并回退单 GPU（`0.870 ms`）**。
+  - **单块模式（`tile_size == 0`）或少于 2 个图块**：无法拆分，自动回退单设备。
+  - **零拷贝直显预览路径（C++ 核心接口 `ensure_host_output = false`）**：直接单 GPU 执行，避免 CPU->VRAM 回传。
+
+### 6.4 C11 与 C++17 三模式调用及 `HybridStats` 查询示例
+
+#### C++17 RAII 示例（`portraitflow::embed`）
+
+```cpp
+#include <portraitflow/embed.hpp>
+#include <iostream>
+#include <vector>
+
+namespace pf = portraitflow::embed;
+
+void run_hybrid_example(const pf::ImageView& in, const pf::ImageMutView& out) {
+    pf::ContextOptions ctx_opts;
+    ctx_opts.backend = pf::BackendKind::Auto;
+    ctx_opts.tile_size = 256;
+    ctx_opts.execution_mode = pf::ExecutionMode::Hybrid;
+    ctx_opts.hybrid_min_benefit_ms = 0.0f;  // 0.0f = 默认 1.5 ms 净收益门槛
+
+    pf::Context ctx(ctx_opts);
+    ctx.load_preset_graph(pf::PresetKind::P2Portrait, 6, true, true);
+
+    pf::ProcessOptions proc_opts;
+    proc_opts.execution_mode = pf::ExecutionMode::Hybrid;
+    proc_opts.hybrid_min_benefit_ms = -1.0f;  // < 0.0f 强制跳过净收益门槛（测试/压测用）
+
+    ctx.process(in, out, proc_opts);
+
+    const pf::HybridStats hs = ctx.last_hybrid_stats();
+    std::cout << "Mode requested=" << pf::execution_mode_name(hs.requested_mode)
+              << ", effective=" << pf::execution_mode_name(hs.effective_mode)
+              << ", fallback=" << (hs.used_fallback ? hs.fallback_reason : "none")
+              << ", tiles(cpu/gpu/total)=" << hs.cpu_tiles << "/"
+              << hs.gpu_tiles << "/" << hs.total_tiles
+              << ", benefit=" << hs.predicted_benefit_ms << " ms\n";
+}
+```
+
+#### 纯 C11 ABI 示例（`portraitflow/c_api.h`）
+
+```c
+#include <portraitflow/c_api.h>
+#include <stdio.h>
+
+void run_hybrid_c11(pf_context_t* ctx,
+                    const pf_image_view_t* in_view,
+                    const pf_image_mut_view_t* out_view) {
+    pf_process_options_t proc_opts;
+    pf_process_options_init(&proc_opts);
+    proc_opts.tile_size = 256;
+    proc_opts.execution_mode = PF_EXECUTION_MODE_HYBRID;
+    proc_opts.hybrid_min_benefit_ms = 0.0f; /* 0.0f = 默认 1.5 ms 门槛 */
+
+    if (pf_context_process(ctx, in_view, out_view, &proc_opts) == PF_STATUS_OK) {
+        pf_hybrid_stats_t hs;
+        pf_hybrid_stats_init(&hs);
+        if (pf_context_last_hybrid_stats(ctx, &hs) == PF_STATUS_OK) {
+            printf("exec=%s fallback=%d (%s) tiles=%u/%u/%u benefit=%.2fms\n",
+                   pf_execution_mode_name(hs.effective_mode),
+                   hs.used_fallback,
+                   hs.fallback_reason,
+                   hs.cpu_tiles, hs.gpu_tiles, hs.total_tiles,
+                   hs.predicted_benefit_ms);
+        }
+    }
+}
+```
+
+### 6.5 `v1.0.1` 尾部追加 ABI 兼容规则（`struct_size`）
+
+- `v1.1.0` 仅在 `pf_context_options_t` 与 `pf_process_options_t` **结构体末尾**追加了 `execution_mode` 与 `hybrid_min_benefit_ms` 两个字段，`pf_process_stats_t`（32 字节）完全未改动，`PORTRAITFLOW_ABI_VERSION` 保持 `1U`、共享库 `SOVERSION` 保持 `1`。
+- `pf_context_create` 与 `pf_context_process` 接受区间 `[offsetof(T, execution_mode), sizeof(T)]` 内的 `struct_size`：使用 `v1.0.1` 头文件编译的旧版宿主传入较小的 `struct_size` 时，引擎不会读取尾部越界内存，而是自动对未传入字段填入安全默认值（`execution_mode = PF_EXECUTION_MODE_AUTO`、`hybrid_min_benefit_ms = 0.0f`），实现**旧宿主二进制零重编无缝升级**；传入小于 `v1.0.1` 大小或大于当前 `sizeof(T)` 的非法 `struct_size` 仍会被拒绝（`PF_STATUS_INVALID_ARGUMENT`）。
+- `pf_context_last_hybrid_stats(ctx, &hs)` 接受 `hs.struct_size == 0` 或 `sizeof(pf_hybrid_stats_t)`（推荐先调用 `pf_hybrid_stats_init(&hs)`）。
+
+---
+
+## 7. 宿主注入钩子（Allocator / Logger / Progress）
 
 所有回调均通过 `pf_context_options_t`（或 C++ `embed::ContextOptions`）在**每个上下文独立注入**，不存在全局回调变量。
 
-### 6.1 自定义对齐内存分配器（`pf_allocator_t`）
+### 7.1 自定义对齐内存分配器（`pf_allocator_t`）
 
 ```c
 typedef void* (*pf_alloc_fn)(void* user_data, size_t size, size_t alignment);
@@ -408,14 +534,14 @@ typedef void  (*pf_free_fn)(void* user_data, void* ptr, size_t size, size_t alig
 - 若 `alloc` 返回 `NULL`，引擎将其干净捕获并返回 `PF_STATUS_OUT_OF_MEMORY`，不会崩溃或泄漏。
 - 宿主必须确保 `allocator` 函数指针及其 `user_data` 在 `pf_context_destroy(ctx)` 返回前保持有效。
 
-### 6.2 日志回调（`pf_log_fn`）
+### 7.2 日志回调（`pf_log_fn`）
 
 - 签名：`void (*pf_log_fn)(void* user_data, pf_log_level_t level, const char* message);`
 - 日志级别：`PF_LOG_TRACE (0)`、`PF_LOG_DEBUG (1)`、`PF_LOG_INFO (2)`、`PF_LOG_WARN (3)`、`PF_LOG_ERROR (4)`。
 - `message` 为 UTF-8 编码以 `\0` 结尾的字符串，仅在回调函数返回前有效；如需异步落盘请在回调内拷贝。
 - 若在 `pf_context_create` 阶段即发生错误（如请求了不可用的 Vulkan 后端），只要传入了 `opts->log_fn`，引擎仍会通过该日志回调输出诊断信息。
 
-### 6.3 进度回调与任务取消（`pf_progress_fn`）
+### 7.3 进度回调与任务取消（`pf_progress_fn`）
 
 - 在处理关键阶段依次回调（`start` -> `prepare_input` -> `convert_output` -> `complete`，进度单调递增 `0.0f` 到 `1.0f`）。
 - **C API 返回值约定**：返回 `0` 表示继续，返回非 `0` 表示立即取消，使 `pf_context_process` 中止并返回 `PF_STATUS_CANCELLED`。
@@ -424,7 +550,7 @@ typedef void  (*pf_free_fn)(void* user_data, void* ptr, size_t size, size_t alig
 
 ---
 
-## 7. 内存所有权与并发线程安全契约
+## 8. 内存所有权与并发线程安全契约
 
 1. **零全局可变单例状态**：
    - 引擎内不维护任何全局共享的图形上下文、全局缓存或全局错误状态。
@@ -440,7 +566,7 @@ typedef void  (*pf_free_fn)(void* user_data, void* ptr, size_t size, size_t alig
 
 ---
 
-## 8. SemVer 与 ABI 兼容及升级规范
+## 9. SemVer 与 ABI 兼容及升级规范
 
 PortraitFlow 对公共嵌入接口严格遵循 [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html)：
 
@@ -451,16 +577,17 @@ PortraitFlow 对公共嵌入接口严格遵循 [Semantic Versioning 2.0.0](https
      ```
 2. **Patch（`1.0.x`）与 Minor（`1.y.z`）二进制兼容保证**：
    - 在 `1.x` 主版本周期内，不会删除或修改已有 `PF_API` 函数签名、已有枚举数值与结构体已有字段偏移；仅允许向后新增 `PF_API` 函数、枚举末尾追加项或在选项结构体尾部追加字段。
-   - CMake `PortraitFlowConfigVersion.cmake` 采用 `SameMajorVersion` 兼容策略，宿主使用 `find_package(PortraitFlow 1.0 CONFIG REQUIRED)` 可无缝兼容所有 `1.x.y` 补丁与次版本更新（动态库替换无需重编宿主，除非使用新版本新增 API）。
-3. **`struct_size` 初始化与前向兼容规则**：
+   - `v1.1.0` 严格遵循此契约：`SOVERSION` 保持 `1`，`pf_process_stats_t` 布局不变，新增 3 个 `PF_API` 入口（`pf_execution_mode_name`、`pf_hybrid_stats_init`、`pf_context_last_hybrid_stats`）及尾追加选项字段；CMake `PortraitFlowConfigVersion.cmake` 采用 `SameMajorVersion` 兼容策略，宿主使用 `find_package(PortraitFlow 1.0 CONFIG REQUIRED)` 可无缝兼容所有 `1.x.y` 补丁与次版本更新（旧版宿主动态库直接替换无需重编；使用新特性时建议指定 `1.1`）。
+3. **`struct_size` 初始化与跨版本兼容规则**：
    - 宿主填充 `pf_context_options_t` 与 `pf_process_options_t` 时，**必须**调用 `pf_context_options_init(&opts)` / `pf_process_options_init(&opts)`（自动清零并写入 `opts.struct_size = sizeof(*opts)`）。
-   - 当前 `v1.0.1` 会校验 `struct_size == sizeof(...)` 以拦截未初始化的栈内存结构体；后续 Minor 版本若在结构体末尾扩展字段，将依据 `struct_size` 自动识别旧版本二进制宿主并对新增字段使用安全默认值。
+   - `v1.1.0` 校验 `struct_size` 必须位于 `[offsetof(..., execution_mode), sizeof(...)]` 区间内：既可拦截未初始化的栈内存结构体，又能依据 `struct_size` 自动识别 `v1.0.1` 旧版二进制宿主并对新增的 `execution_mode` / `hybrid_min_benefit_ms` 使用安全默认值（`PF_EXECUTION_MODE_AUTO` 与 `0.0f`）。
+   - 查询混合统计结构体 `pf_hybrid_stats_t` 时应调用 `pf_hybrid_stats_init(&hs)`（接受 `struct_size == 0` 或 `sizeof(pf_hybrid_stats_t)`）。
 
 ---
 
-## 9. 预设管线与常用参数速查
+## 10. 预设管线与常用参数速查
 
-### 9.1 预设枚举（`pf_preset_kind_t` / `embed::PresetKind`）
+### 10.1 预设枚举（`pf_preset_kind_t` / `embed::PresetKind`）
 
 - `PF_PRESET_P15_TEXTURE`（`PresetKind::P15Texture`）：纹理基线预设，按顺序循环创建 `SkinSmoothing`、`TextureEnhance`、`Hydration`（`effect_count > 3` 时自动带 `_2`、`_3` 后缀）。
 - `PF_PRESET_P2_PORTRAIT`（`PresetKind::P2Portrait`）：P2 全功能人像预设，`effect_count = 1..10` 时依次包含 10 个不同算子（`> 10` 时追加 `_2` 实例）：
@@ -478,7 +605,7 @@ PortraitFlow 对公共嵌入接口严格遵循 [Semantic Versioning 2.0.0](https
 | `8` | `Rosiness` | 色彩 | `strength` (float), `cheek_focus` (float), `skin_protect` (float) |
 | `9` | `BodySlim` | 几何 | `waist_slim` (float), `shoulder_narrow` (float), `hip_curve` (float) |
 
-### 9.2 会话 JSON 加载、查询与保存
+### 10.2 会话 JSON 加载、查询与保存
 
 - 通过 `pf_context_effect_count(ctx)` 与 `pf_context_effect_name(ctx, idx)` 遍历已加载效果。
 - 通过 `pf_context_set_effect_enabled(ctx, name_or_null, idx, enabled)` 进行零拷贝旁路开关。

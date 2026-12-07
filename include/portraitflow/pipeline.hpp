@@ -112,7 +112,42 @@ public:
                                  int32_t tile_size = 256, bool ensure_host = true,
                                  ExecutionStats* stats = nullptr, bool enable_fusion = false);
 
+    ConstImagePtr render_export_with_mode(ComputeBackend& cpu_backend,
+                                          ComputeBackend* gpu_backend,
+                                          HostBufferPool& host_pool,
+                                          int32_t tile_size = 256,
+                                          ExecutionMode mode = ExecutionMode::Auto,
+                                          float hybrid_min_benefit_ms = 0.0f,
+                                          bool ensure_host = true,
+                                          ExecutionStats* stats = nullptr,
+                                          bool enable_fusion = false);
+
+    ConstImagePtr render_roi_with_mode(const Rect& roi,
+                                       ComputeBackend& cpu_backend,
+                                       ComputeBackend* gpu_backend,
+                                       HostBufferPool& host_pool,
+                                       int32_t tile_size = 256,
+                                       ExecutionMode mode = ExecutionMode::Auto,
+                                       float hybrid_min_benefit_ms = 0.0f,
+                                       bool ensure_host = true,
+                                       ExecutionStats* stats = nullptr,
+                                       bool enable_fusion = false);
+
+    ConstImagePtr render_preview_with_mode(int32_t preview_width,
+                                           int32_t preview_height,
+                                           ComputeBackend& cpu_backend,
+                                           ComputeBackend* gpu_backend,
+                                           HostBufferPool& host_pool,
+                                           int32_t tile_size = 256,
+                                           ExecutionMode mode = ExecutionMode::Auto,
+                                           float hybrid_min_benefit_ms = 0.0f,
+                                           bool ensure_host = true,
+                                           ExecutionStats* stats = nullptr,
+                                           bool enable_fusion = false);
+
 private:
+    void activate_full_source();
+    void activate_preview_source(int32_t preview_width, int32_t preview_height);
     ConstImagePtr full_source_;
     ConstImagePtr cached_preview_source_;
     int32_t cached_preview_w_ = 0;

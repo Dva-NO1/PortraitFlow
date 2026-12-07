@@ -1,10 +1,10 @@
 # PortraitFlow（映盒布丁）
 
-> **当前版本：`v1.0.1` 可嵌入发行版** · [宿主集成指南 (EMBEDDING.md)](EMBEDDING.md) · [版本更新日志 (CHANGELOG.md)](CHANGELOG.md) · [最小外部宿主示例 (examples/minimal-host/)](examples/minimal-host/)
+> **当前版本：`v1.1.0` 可嵌入与三模式异构调度发行版** · [宿主集成指南 (EMBEDDING.md)](EMBEDDING.md) · [版本更新日志 (CHANGELOG.md)](CHANGELOG.md) · [最小宿主示例 (examples/minimal-host/)](examples/minimal-host/) · [三模式混合示例 (examples/hybrid-host/)](examples/hybrid-host/) · [v1.1.0 混合基准报告 (docs/v1.1.0-hybrid-benchmark.md)](docs/v1.1.0-hybrid-benchmark.md)
 
-高性能 GPU 加速非破坏性图像处理引擎（C++17 核心库 `PortraitFlow`：提供纯 C11 稳定嵌入 ABI `c_api.h`、无内部依赖纯头文件 C++17 RAII 封装 `embed.hpp`，以及 Shared + Static CMake/pkg-config 分发包），基于统一 DAG 计算图、共享频率分解、无缝分块（Tiling）、内存/显存池复用与 GPU 数据驻留架构设计，与 UI 框架完全解耦（不依赖 Qt 或任何 GUI 库）。
+高性能 GPU 加速及 CPU+GPU 协同的非破坏性图像处理引擎（C++17 核心库 `PortraitFlow`：提供 `Auto` / `CPU` / `GPU` / `Hybrid` 三模式动态调度、纯 C11 稳定嵌入 ABI `c_api.h`、无内部依赖纯头文件 C++17 RAII 封装 `embed.hpp`，以及 Shared + Static CMake/pkg-config 分发包），基于统一 DAG 计算图、共享频率分解、无缝分块（Tiling）、内存/显存池复用与 GPU 数据驻留架构设计，与 UI 框架完全解耦（不依赖 Qt 或任何 GUI 库）。
 
-> 唯一需求与架构依据见 [ENGINE-SPEC.md](ENGINE-SPEC.md)。本 README 严格区分**已实现并实测验证**与**未完成/待补**内容，所有性能数据均来自本机真实运行输出，详见 [docs/benchmark-results.md](docs/benchmark-results.md)、[docs/p0-bottleneck-analysis.md](docs/p0-bottleneck-analysis.md) 与 [docs/decisions.md](docs/decisions.md)。
+> 唯一需求与架构依据见 [ENGINE-SPEC.md](ENGINE-SPEC.md)。本 README 严格区分**已实现并实测验证**与**未完成/待补**内容，所有性能数据均来自本机真实运行输出，详见 [docs/benchmark-results.md](docs/benchmark-results.md)、[docs/v1.1.0-hybrid-benchmark.md](docs/v1.1.0-hybrid-benchmark.md)、[docs/p0-bottleneck-analysis.md](docs/p0-bottleneck-analysis.md) 与 [docs/decisions.md](docs/decisions.md)。
 
 ---
 
@@ -55,24 +55,24 @@ flowchart TD
 
 ```text
 PortraitFlow/
-├── CMakeLists.txt                     # C++17 CMake 工程（Shared+Static 库 / install / 测试 / 基准 / 演示）
-├── CHANGELOG.md                       # Keep a Changelog 版本变更日志（v1.0.0 – v1.0.1）
-├── EMBEDDING.md                       # 宿主软件嵌入集成指南（CMake / pkg-config / C11 / C++17 / 线程契约）
+├── CMakeLists.txt                     # C++17 CMake 工程（v1.1.0，Shared+Static 库 / install / 测试 / 基准 / 演示）
+├── CHANGELOG.md                       # Keep a Changelog 版本变更日志（v1.0.0 – v1.1.0）
+├── EMBEDDING.md                       # 宿主软件嵌入集成指南（CMake / pkg-config / C11 / C++17 / 三模式调度 / ABI 兼容）
 ├── ENGINE-SPEC.md                     # 项目技术定义文档（唯一需求依据）
 ├── README.md                          # 本文档
 ├── cmake/
-│   ├── PortraitFlowConfig.cmake.in    # find_package(PortraitFlow 1.0) 包配置模板
+│   ├── PortraitFlowConfig.cmake.in    # find_package(PortraitFlow 1.0 / 1.1) 包配置模板
 │   └── portraitflow.pc.in             # pkg-config 元数据模板
 ├── include/portraitflow/              # 公开头文件（无 GUI 依赖）
-│   ├── export.h                       # 版本宏（1.0.1）、ABI 版本号与 PF_API 导出宏
-│   ├── c_api.h                        # 纯 C11 稳定可嵌入 ABI（27 个 PF_API 入口）
+│   ├── export.h                       # 版本宏（1.1.0）、ABI 版本号（1）与 PF_API 导出宏
+│   ├── c_api.h                        # 纯 C11 稳定可嵌入 ABI（30 个 PF_API 入口，含三模式与 HybridStats）
 │   ├── embed.hpp                      # 纯头文件 C++17 RAII 封装（仅依赖 c_api.h 与 STL）
-│   ├── types.hpp                      # 基础类型、Rect、ParamValue、统计结构
+│   ├── types.hpp                      # 基础类型、ExecutionMode、HybridStats、Rect、ParamValue、统计结构
 │   ├── image.hpp                      # ImageBuffer（双端同步状态、HostAllocator）与 HostBufferPool
 │   ├── image_utils.hpp                # 合成测试图、双线性缩放、PPM 导出、误差与接缝指标
 │   ├── tiling.hpp                     # TileScheduler 分块与 Halo 划分
 │   ├── backend.hpp                    # ComputeBackend 后端抽象接口与参数定义
-│   ├── graph.hpp                      # Node、ComputeGraph（DAG、脏传播、缓存、算子融合、执行）
+│   ├── graph.hpp                      # Node、ComputeGraph（DAG、脏传播、双端驻留缓存、HybridCostModel、execute_hybrid）
 │   ├── operators.hpp                  # Source / 纹理 / 色彩 / 几何形变节点（全接入 DAG）
 │   ├── io.hpp                         # 统一图像解码/编码（JPEG/PNG/BMP/TGA/PPM/TIFF/LibRaw + ICC）
 │   ├── face_analysis.hpp              # CNN 人脸与关键点检测、语义蒙版生成与合成数据器
@@ -80,11 +80,11 @@ PortraitFlow/
 │   ├── session_io.hpp                 # 非破坏性 JSON 会话保存/还原
 │   ├── cache.hpp                      # L1/L2/L3 多级缓存与 Spec 4.3 上游依赖失效策略
 │   ├── scheduler.hpp                  # 优先级异步任务调度器与 BatchProcessor
-│   └── pipeline.hpp                   # 管线构建器（P1.5/P2 预设）与 PortraitSession
+│   └── pipeline.hpp                   # 管线构建器（P1.5/P2 预设）与 PortraitSession（含 *_with_mode 接口）
 ├── src/
-│   ├── c_api/                         # C11 ABI 实现（portraitflow_c_api.cpp，每上下文独立状态与回调注入）
+│   ├── c_api/                         # C11 ABI 实现（portraitflow_c_api.cpp，向后兼容 v1.0.1 struct_size）
 │   ├── core/                          # 图像缓冲（含池化读回）、内存池、线程池、图像工具
-│   ├── graph/                         # DAG 调度、算子融合、分块器、管线会话
+│   ├── graph/                         # DAG 调度、hybrid_executor.{hpp,cpp} 动态混合调度器、算子融合、分块器、管线会话
 │   ├── io/                            # stb / libtiff / LibRaw 解码、PNG/JPEG/TIFF ICC 嵌入读取
 │   ├── analysis/                      # libfacedetection CNN 人脸与语义蒙版
 │   ├── color/                         # ColorManager（LittleCMS ICC 创建/识别/转换）
@@ -92,11 +92,12 @@ PortraitFlow/
 │   ├── runtime/                       # MultiLevelCache (L1/L2/L3) 与 AsyncTaskScheduler / BatchProcessor
 │   ├── backend/                       # CPU、OpenCL、Vulkan（11 个 GLSL/SPIR-V 着色器）、工厂
 │   └── operators/                     # 纹理（磨皮/质感/水润）、色彩（4项）、几何形变（3项）
-├── tests/                             # 单元测试套件（28 项核心单测 + test_embed_api.cpp 嵌入 DLL 单测）
-├── bench/                             # 按 ENGINE-SPEC 5.1 口径的 CLI 基准程序（Table 1–7）
-├── examples/                          # demo_main / batch_main CLI + minimal-host/ 独立外部宿主示例工程
+├── tests/                             # 单元测试（32 项核心单测含 test_hybrid_execution.cpp + 10 项 test_embed_api.cpp）
+├── bench/                             # 按 ENGINE-SPEC 5.1 及 v1.1.0 三模式口径的 CLI 基准程序
+├── examples/                          # demo_main / batch_main CLI + minimal-host/ + hybrid-host/ 独立外部宿主示例
 └── docs/
     ├── benchmark-results.md           # 本机真实基准测试输出报告（Table 1–7）
+    ├── v1.1.0-hybrid-benchmark.md     # v1.1.0 三模式与 CPU+GPU 混合调度本机实测基准报告
     ├── p0-bottleneck-analysis.md      # P0 关键路径分段计时与瓶颈定位报告
     ├── p4-halide-evaluation.md        # P4 Halide 同口径评估与不接入决策报告
     ├── clean-build-verification.md    # P4 洁净克隆可复现构建验证记录
@@ -119,7 +120,7 @@ PortraitFlow/
 
 ### 2.2 构建与安装命令
 
-`CMakeLists.txt` 默认开启 `-DPORTRAITFLOW_BUILD_SHARED=ON`，一次构建同时产出**默认隐藏符号的共享库**（仅导出 27 个 `PF_API` 入口）与**静态库归档**，支持 `cmake --install` 导出 CMake 包配置与 `pkg-config`。如需仅构建静态库，可传入 `-DPORTRAITFLOW_BUILD_SHARED=OFF`。
+`CMakeLists.txt` 默认开启 `-DPORTRAITFLOW_BUILD_SHARED=ON`，一次构建同时产出**默认隐藏符号的共享库**（仅导出 30 个 `PF_API` 入口）与**静态库归档**，支持 `cmake --install` 导出 CMake 包配置与 `pkg-config`。如需仅构建静态库，可传入 `-DPORTRAITFLOW_BUILD_SHARED=OFF`。
 
 #### 方式 A：Visual Studio (MSVC)
 
@@ -138,34 +139,38 @@ cmake --install build --prefix C:\opt\PortraitFlow
 ```
 
 构建与安装产物（`build/` 已被 `.gitignore` 忽略）：
-- **共享库 (`PortraitFlow::portraitflow`)**：MinGW 下为 `libPortraitFlow.dll` + `libPortraitFlow.dll.a`（MSVC 下为 `PortraitFlow.dll` + `PortraitFlow.lib`，Linux 下为 `libPortraitFlow.so.1.0.1`）
+- **共享库 (`PortraitFlow::portraitflow`)**：MinGW 下为 `libPortraitFlow.dll` + `libPortraitFlow.dll.a`（MSVC 下为 `PortraitFlow.dll` + `PortraitFlow.lib`，Linux 下为 `libPortraitFlow.so.1.1.0`）
 - **静态库 (`PortraitFlow::portraitflow_static` / `PortraitFlow::PortraitFlow`)**：`libPortraitFlowStatic.a`（MSVC 下为 `PortraitFlowStatic.lib`）
 - **安装导出文件**：`include/portraitflow/*.h(pp)`、`lib/cmake/PortraitFlow/PortraitFlowConfig*.cmake`、`lib/pkgconfig/portraitflow.pc`
 - **测试与 CLI 可执行文件**：
-  - `portraitflow_tests.exe`：P0–P3 核心引擎单元测试（CTest：`PortraitFlowUnitTests`）
-  - `portraitflow_embed_tests.exe`：链接共享库 `PortraitFlow::portraitflow` 的嵌入 C ABI / DLL / RAII 单元测试（CTest：`PortraitFlowEmbedTests`）
-  - `portraitflow_bench.exe`：性能基准测试 CLI
-  - `portraitflow_demo.exe`：非破坏性编辑演示 CLI
-  - `portraitflow_batch.exe`：多图批量队列、后台预加载与并发抢占 CLI
+  - `portraitflow_tests.exe`：32 项核心引擎单元测试（含 `test_hybrid_execution.cpp`，CTest：`PortraitFlowUnitTests`）
+  - `portraitflow_embed_tests.exe`：10 项链接共享库 `PortraitFlow::portraitflow` 的嵌入 C ABI / DLL / RAII / 三模式单元测试（CTest：`PortraitFlowEmbedTests`）
+  - `portraitflow_bench.exe`：性能基准测试 CLI（含 `--hybrid-benchmark`）
+  - `portraitflow_demo.exe`：非破坏性编辑演示 CLI（支持 `--mode` / `--hybrid-threshold`）
+  - `portraitflow_batch.exe`：多图批量队列、后台预加载与并发抢占 CLI（支持 `--mode` / `--hybrid-threshold`）
 
 ### 2.3 运行测试、演示与基准
 
 ```powershell
-# 1. 运行全部单元测试（CTest）
+# 1. 运行全部单元测试（CTest：32 + 10）
 ctest --test-dir build --output-on-failure -V
 
-# 2. 运行演示程序（默认不产生任何本地文件；可加 --out-ppm output.ppm 导出预览图）
+# 2. 运行演示程序（支持 --mode auto|cpu|gpu|hybrid --hybrid-threshold <ms>）
 .\build\portraitflow_demo.exe
+.\build\portraitflow_demo.exe --mode hybrid --hybrid-threshold -1
 
-# 3. 运行批量队列与并发交互抢占演示 CLI
-.\build\portraitflow_batch.exe --count 6 --backend vulkan --prefetch 2 --inject-previews 3
+# 3. 运行批量队列与并发交互抢占演示 CLI（支持 --mode / --hybrid-threshold）
+.\build\portraitflow_batch.exe --count 6 --backend vulkan --mode hybrid --prefetch 2 --inject-previews 3
 
-# 4. 运行完整基准测试（默认同时跑 CPU / OpenCL / Vulkan，打印表格并可写入 Markdown）
+# 4. 运行完整 P0-P4 基准测试或 v1.1.0 三模式混合基准测试
 .\build\portraitflow_bench.exe --output docs/benchmark-results.md
+.\build\portraitflow_bench.exe --hybrid-benchmark docs/v1.1.0-hybrid-benchmark.md
 
 # 基准程序常用参数
 .\build\portraitflow_bench.exe --help
 # --backend cpu|opencl|vulkan|all
+# --mode auto|cpu|gpu|hybrid --hybrid-threshold <float_ms>
+# --hybrid-benchmark <markdown-path>
 # --preview-w 1920 --preview-h 1280
 # --full-w 7008 --full-h 4672
 # --roi-w 1280 --roi-h 720
@@ -210,17 +215,54 @@ int main() {
 }
 ```
 
-完整可编译外部工程见 [`examples/minimal-host/`](examples/minimal-host/)：
+完整可编译外部工程见基础示例 [`examples/minimal-host/`](examples/minimal-host/) 与三模式混合示例 [`examples/hybrid-host/`](examples/hybrid-host/)：
 
 ```powershell
 cmake -S examples/minimal-host -B build-host -G Ninja -DCMAKE_PREFIX_PATH="C:\opt\PortraitFlow"
 cmake --build build-host -j
 .\build-host\portraitflow_minimal_host.exe
+
+# 或构建并运行 v1.1.0 三模式 / HYBRID 示例（find_package(PortraitFlow 1.1)）：
+cmake -S examples/hybrid-host -B build-hybrid-host -G Ninja -DCMAKE_PREFIX_PATH="C:\opt\PortraitFlow"
+cmake --build build-hybrid-host -j
+.\build-hybrid-host\portraitflow_hybrid_host.exe
 ```
 
 ---
 
-## 4. 本机实测基准摘要
+## 4. 三模式执行与 CPU+GPU 混合调度（v1.1.0）
+
+`v1.1.0` 新增 `AUTO` / `CPU` / `GPU` / `HYBRID` 三模式执行支持，覆盖核心引擎（`ExecutionMode`、`ComputeGraph::execute_hybrid`）、纯 C11 ABI（`pf_execution_mode_t`、`pf_hybrid_stats_t`）、C++17 RAII（`embed::ExecutionMode`、`embed::HybridStats`）与全套 CLI（`--mode auto|cpu|gpu|hybrid --hybrid-threshold <float_ms>`），默认 `AUTO` 完全保持 `v1.0.1` 行为不变。
+
+### 4.1 动态队列调度、成本模型与回退策略
+
+- **动态原子块队列 + Straggler Tail-Guard**：`HybridExecutor` 以 `TileScheduler` 图块为单位构建无静态百分比切分的动态队列——GPU 端自适应拉取同行连续块批次（随余量自动收缩至 1），CPU 端线程并发窃取单块（内部经 32 px 子块并行）；当预测单块 CPU 耗时超过 GPU 剩余队列预估耗时时，**Straggler Tail-Guard** 阻止 CPU 继续拉块，避免尾块拖慢整帧。
+- **成本感知门控（`HybridCostModel`）**：由“实测算子画像先验 + 运行时 EMA 自适应校准”驱动，内置 **`1.5 ms`** 默认净收益门槛（`--hybrid-threshold 0` / `0.0f` = 默认 `1.5 ms`，`< 0` = 强制 `0 ms` 并发拆分，`> 0` = 自定义毫秒阈值）。
+- **诚实自动回退边界**：
+  - **小画幅（如 `512x512`、`1920x1280`）或极轻量链路**：默认 `1.5 ms` 门槛会自动回退至最优单设备（避免线程协调与同步得不偿失）。
+  - **零拷贝直显路径（`ensure_host_output = false`）**：自动路由单 GPU（`0/135/135` tiles，`used_fallback=true`），避免 CPU 块经 PCIe 回传 VRAM。
+  - **HYBRID 有效收益场景**：大画幅主机回读导出（4K `3840x2160` / 33MP `7008x4672`）的色彩链及 OpenCL+CPU 并发负载。
+
+### 4.2 v1.1.0 本机实测数据摘要（`docs/v1.1.0-hybrid-benchmark.md`）
+
+以下实测数字均直接采自 `portraitflow_bench --hybrid-benchmark docs/v1.1.0-hybrid-benchmark.md`（硬件：`AMD Ryzen 9 7945HX` 32 逻辑线程 CPU + `NVIDIA GeForce RTX 5060 Laptop GPU`，`tile_size = 256`，3 次运行中位数，Warm-Source 稳态导出）：
+
+| 负载与后端 | 分辨率 | CPU | 单 GPU | HYBRID (default) | HYBRID (forced `-1.0f`) | 实测结论 |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| 3 项纹理链 (Vulkan) | `512x512` | 16.42 ms | 1.11 ms | **0.870 ms** (回退 `0/4/4`) | 2.70 ms (`1/3/4`) | 小图强拆反慢 2.4x，默认门控准确回退单 GPU |
+| 3 项纹理链 (Vulkan) | `1920x1280` | 65.17 ms | 8.45 ms | **8.88 ms** (回退 `0/40/40`) | 9.32 ms (`2/38/40`) | 1080p 级纹理 GPU 已极快，默认门控安全回退 |
+| 4 项色彩链 (Vulkan) | `3840x2160` | 41.79 ms | 21.25 ms | 21.12 ms (回退 `0/135/135`) | **20.36 ms** (`6/129/135`) | 4K 色彩强制并发提速至 GPU 的 **1.04x** / CPU 的 **2.05x** |
+| 3 项纹理链 (OpenCL) | `3840x2160` | 194.00 ms | 33.94 ms | 27.46 ms (回退 `0/135/135`) | **23.40 ms** (`3/132/135`) | OpenCL 4K 并发拆分提速至单 GPU 的 **1.45x** / CPU 的 **8.29x** |
+| 3 项纹理链 (OpenCL) | `7008x4672` | 779.57 ms | 109.15 ms | **101.55 ms** (`20/512/532`) | **100.39 ms** (`16/516/532`) | 33MP OpenCL 默认门控即自动激活并发，提速 **1.07x–1.09x** |
+| 4 项色彩链 (Vulkan) | `7008x4672` | 163.01 ms | 92.03 ms | 93.88 ms (`25/507/532`) | 94.69 ms (`21/511/532`) | 33MP 默认门控激活 CPU 协同（25 块由 CPU 并发分担） |
+| 10 项全算子未融合 (OpenCL) | `7008x4672` | 1603.94 ms | 1024.54 ms | 1204.53 ms (回退) | **959.51 ms** (`87/445/532`) | 33MP 重负载 CPU 分担 87 块，提速至单 GPU 的 **1.07x** |
+| 10 项全算子 `ensure_host=false` (Vulkan) | `3840x2160` | 427.47 ms | 149.38 ms | **144.29 ms** (回退 `0/135/135`) | **146.07 ms** (回退 `0/135/135`) | 即使强制 `-1.0f`，设备驻留直显仍严格单 GPU 不回传 |
+
+> 注：33MP (`7008x4672`) 未融合 10 项全算子在 Vulkan 上因中间全画幅显存需求超出设备内存触发 `VK_ERROR_OUT_OF_DEVICE_MEMORY`，开启算子融合（Fused）后 Vulkan 单 GPU（`597.38 ms`）与 OpenCL 单 GPU（`568.31 ms`）均可顺利完成；详见 [docs/v1.1.0-hybrid-benchmark.md](docs/v1.1.0-hybrid-benchmark.md)。
+
+---
+
+## 5. 本机实测基准摘要（P0–P4）
 
 完整实测表格与方法说明见 [docs/benchmark-results.md](docs/benchmark-results.md)。
 
@@ -249,7 +291,7 @@ P3 优化与实测亮点（预览 `1920x1280` / 33MP 导出 / 批量队列）：
 
 ---
 
-## 5. 当前实现状态表（逐项对照 `ENGINE-SPEC.md` P0–P4）
+## 6. 当前实现状态表（逐项对照 `ENGINE-SPEC.md` P0–P4 与 v1.x 演进）
 
 | 阶段 / 模块 | 对应文档能力 | 状态 | 说明与诚实边界 |
 | --- | --- | --- | --- |
@@ -273,6 +315,7 @@ P3 优化与实测亮点（预览 `1920x1280` / 33MP 导出 / 批量队列）：
 | **P4** | Halide 按需评估（选代表算子同口径实测） | **已完成（不接入）** | 选用 `SkinSmoothing` 在隔离环境完成 Halide 22.1.0 CPU/OpenCL/Vulkan AOT 实测：虽 Halide AVX-512 CPU 快于标量 C++ CPU（`11.38 vs 93.48 ms`），但原生 Vulkan（`0.588 ms`）与 OpenCL（`0.893 ms`）全面快于 Halide OpenCL（`1.080 ms`）及 Halide Vulkan（`2.345 ms`，33MP D2H 退化至 `12921 ms`）。依文档「不强制更换后端」原则明确不接入，完整数据见 [docs/p4-halide-evaluation.md](docs/p4-halide-evaluation.md)。 |
 | **P4** | 洁净目录独立克隆复现构建验收 | **已完成** | 在全新克隆目录按本 README 命令执行零预装拉取与构建：Configure `55.68 s`、Build `12.59 s`、`CTest 28/28` PASS（`2.72 s`）、无私有路径/无额外 DLL 依赖，详情见 [docs/clean-build-verification.md](docs/clean-build-verification.md)。 |
 | **v1.0.1** | 可嵌入 C11 ABI / C++17 RAII / 分发封装 | **已完成** | 新增纯 C11 `c_api.h`（27 个 `PF_API` 导出符号）、零内部依赖 `embed.hpp`、每上下文 `pf_allocator_t` / `pf_log_fn` / `pf_progress_fn` 注入、`PORTRAITFLOW_BUILD_SHARED=ON` 双产物与 `find_package(PortraitFlow 1.0)` / `portraitflow.pc`、`examples/minimal-host/` 与 `tests/test_embed_api.cpp`，详情见 [EMBEDDING.md](EMBEDDING.md) 与 [CHANGELOG.md](CHANGELOG.md)。 |
+| **v1.1.0** | 三模式执行（`CPU`/`GPU`/`HYBRID`/`AUTO`）与成本感知混合动态调度 | **已完成** | 新增 `ExecutionMode` / `pf_execution_mode_t`（30 个 `PF_API` 入口，向后兼容 `v1.0.1` `struct_size` 与 `ABI 1`）、`HybridExecutor` 动态原子队列 + Straggler Tail-Guard、`HybridCostModel`（算子画像先验 + EMA 自适应校准 + `1.5 ms` 默认门限 + `ensure_host_output=false` 单 GPU 规则）、双端驻留增量缓存协调、CLI `--mode`/`--hybrid-threshold`、`examples/hybrid-host/`、`test_hybrid_execution.cpp`（32/32 单测 + 10/10 嵌入测试）及 [docs/v1.1.0-hybrid-benchmark.md](docs/v1.1.0-hybrid-benchmark.md)。 |
 
 > **待外部条件说明（诚实边界）**：
 > - **朋友现有软件宿主集成**（P3 零拷贝画布呈现）：引擎已实现 UI 完全解耦与设备驻留，实际嵌入式接入需对方提供 **宿主工程源码或插件/渲染接口定义（Qt Widget/Quick / OpenGL / Vulkan Swapchain 句柄传递规范）**。
@@ -280,7 +323,7 @@ P3 优化与实测亮点（预览 `1920x1280` / 33MP 导出 / 批量队列）：
 
 ---
 
-## 6. 后续与外部交接建议
+## 7. 后续与外部交接建议
 
 1. **直接拉取可用**：克隆本仓库后按第 2 节命令即可在 Windows（MSVC 或 LLVM-MinGW + Ninja）一键拉取全部依赖并构建运行，无需额外环境配置。
 2. **接入宿主软件（待外部条件）**：将宿主渲染纹理/设备队列与 `PortraitSession::render_preview(..., ensure_host=false)` 对接，即可完全消除预览档 D2H 开销（从 `~9.5 ms` 降至 `~2.9 ms` GPU-Only）。

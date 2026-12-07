@@ -1,0 +1,20 @@
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+find_dependency(Threads)
+
+if(NOT TARGET PortraitFlow::portraitflow)
+    include("${CMAKE_CURRENT_LIST_DIR}/PortraitFlowTargets.cmake")
+endif()
+
+set(PORTRAITFLOW_VERSION "@PROJECT_VERSION@")
+set(PORTRAITFLOW_BUILD_SHARED @PORTRAITFLOW_BUILD_SHARED@)
+
+if(TARGET PortraitFlow::portraitflow)
+    set(PortraitFlow_portraitflow_FOUND TRUE)
+endif()
+if(TARGET PortraitFlow::portraitflow_static)
+    set(PortraitFlow_portraitflow_static_FOUND TRUE)
+endif()
+
+check_required_components(PortraitFlow)

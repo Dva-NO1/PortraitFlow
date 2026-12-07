@@ -1,0 +1,72 @@
+# Changelog
+
+All notable changes to **PortraitFlow** will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+> **Release Maintenance Rule:** Every future release **must** append its release notes cleanly to this file. Add in-flight changes under `## [Unreleased]` during development, and promote them into a dated `## [X.Y.Z] - YYYY-MM-DD` section (using standard `Added`, `Changed`, `Deprecated`, `Removed`, `Fixed`, and `Security` subsections) before cutting or tagging a release.
+
+## [Unreleased]
+
+## [1.0.1] - 2026-12-07
+
+### Added
+- **Pure-C11 Embeddable C ABI** (`include/portraitflow/export.h`, `include/portraitflow/c_api.h`, `src/c_api/portraitflow_c_api.cpp`):
+  - Added version and ABI macros (`PORTRAITFLOW_VERSION_MAJOR=1`, `PORTRAITFLOW_VERSION_MINOR=0`, `PORTRAITFLOW_VERSION_PATCH=1`, `PORTRAITFLOW_VERSION_STRING="1.0.1"`, `PORTRAITFLOW_ABI_VERSION=1U`) and symbol export macro `PF_API` (`PORTRAITFLOW_SHARED` / `PORTRAITFLOW_EXPORTS` for `dllexport`/`dllimport` on Windows and `visibility("default")` on ELF/Mach-O).
+  - Exported 27 `PF_API` entry points with pure `<stddef.h>` / `<stdint.h>` C11 header isolation:
+    - Version & ABI inspection: `pf_version_string`, `pf_version_numbers`, `pf_abi_version`.
+    - Status & per-context diagnostics: `pf_status_name`, `pf_context_last_error`, `pf_context_last_status` over `pf_status_t` (`PF_STATUS_OK` through `PF_STATUS_INTERNAL_ERROR`, including `PF_STATUS_CANCELLED` and `PF_STATUS_OUT_OF_MEMORY`).
+    - Opaque `pf_context_t` lifecycle & backend inspection: `pf_context_options_init`, `pf_context_create`, `pf_context_destroy`, `pf_context_backend_info`, `pf_context_active_backend`, `pf_context_set_progress_callback`.
+    - Session JSON & preset graph loading/persistence: `pf_context_load_session_json`, `pf_context_load_session_file`, `pf_context_load_preset_graph` (`PF_PRESET_P15_TEXTURE`, `PF_PRESET_P2_PORTRAIT`), `pf_context_save_session_json`, `pf_context_serialize_session_json` (including two-step capacity query).
+    - Effect enumeration, parameter & bypass mutation: `pf_context_effect_count`, `pf_context_effect_name`, `pf_context_set_param_float`, `pf_context_set_param_int`, `pf_context_set_param_bool`, `pf_context_set_param_string`, `pf_context_set_effect_enabled` (resolving by exact effect name or index).
+    - Zero-takeover caller-owned pixel views & execution: `pf_process_options_init`, `pf_context_process`, `pf_context_last_stats` using `pf_image_view_t` / `pf_image_mut_view_t` supporting `PF_PIXEL_FORMAT_RGBA8_UNORM`, `RGB8_UNORM`, `BGRA8_UNORM`, `RGBA32F`, color spaces `PF_COLOR_SPACE_LINEAR_SRGB`, `SRGB`, `DISPLAY_P3`, arbitrary row `stride_bytes` (preserving row padding bytes untouched), full-frame / ROI (crop or full-canvas) / scaled preview execution, and input content-hash caching to preserve incremental DAG recomputation across parameter edits.
+- **Header-Only RAII C++17 Wrapper** (`include/portraitflow/embed.hpp`):
+  - Layered strictly above `portraitflow/c_api.h` and standard C++17 headers without including internal headers or leaking internal engine types.
+  - Added `portraitflow::embed::Context` (move-only RAII wrapper with throwing constructor/methods and non-throwing `Context::create` / `try_process`), `Error` (`std::runtime_error` + `status()`), scoped enums (`Status`, `LogLevel`, `BackendKind`, `PresetKind`, `PixelFormat`, `ColorSpace`), value descriptors (`Rect`, `ImageView`, `ImageMutView`, `ProcessOptions`, `ProcessStats`, `ContextOptions`), `std::function` callback trampolines, and `set_param` / `set_param_*` overloads.
+- **Per-Context Host Injection & Concurrency Contract**:
+  - Wired per-context `pf_allocator_t` (`alloc`, `free`, `user_data`) into `HostAllocator`, `ImageBuffer`, and `HostBufferPool` (`include/portraitflow/image.hpp`, `src/core/image.cpp`, `src/core/buffer_pool.cpp`) as well as C API host buffers, enforcing matching `(size, alignment)` on allocation and deallocation.
+  - Added per-context `pf_log_fn` (`PF_LOG_TRACE`..`PF_LOG_ERROR`) and cancellable `pf_progress_fn` (non-zero return cancels with `PF_STATUS_CANCELLED`; `embed::Context` `progress_callback` returns `true` to cancel).
+  - Eliminated mutable global singleton state across `pf_context_t` instances and codified the thread-safety contract in `c_api.h` and `embed.hpp`: distinct contexts are safe to use concurrently across threads, while calls on the same context must be serialized.
+- **Shared + Static CMake Packaging & Distribution** (`CMakeLists.txt`, `cmake/PortraitFlowConfig.cmake.in`, `cmake/portraitflow.pc.in`):
+  - Added `PORTRAITFLOW_BUILD_SHARED=ON` default producing both shared (`PortraitFlow::portraitflow`, `PortraitFlow`) and static (`PortraitFlow::portraitflow_static`, `PortraitFlowStatic`) targets alongside `CMAKE_POSITION_INDEPENDENT_CODE ON`.
+  - Enabled default hidden symbol visibility (`CXX_VISIBILITY_PRESET hidden`, `C_VISIBILITY_PRESET hidden`, `VISIBILITY_INLINES_HIDDEN ON`, and `-Wl,--exclude-libs,ALL` on Linux) so only `PF_API` symbols are exported from the shared library.
+  - Added `install()` rules for libraries, headers under `include/portraitflow/`, CMake package config (`find_package(PortraitFlow 1.0)` with `SameMajorVersion` compatibility exporting `PortraitFlow::portraitflow` and `PortraitFlow::portraitflow_static`), and `pkg-config` metadata (`portraitflow.pc`).
+- **Consumer Example, Embedding Tests & Documentation**:
+  - Added standalone external consumer CMake project (`examples/minimal-host/CMakeLists.txt`, `examples/minimal-host/main.cpp`) using `find_package(PortraitFlow 1.0 CONFIG REQUIRED)` and `PortraitFlow::portraitflow`.
+  - Added embedding C ABI / DLL / RAII C++ unit test suite (`tests/test_embed_api.cpp`, CTest target `PortraitFlowEmbedTests` / `portraitflow_embed_tests`).
+  - Added host integration guide (`EMBEDDING.md`) and established this `CHANGELOG.md`.
+
+### Changed
+- Bumped project version in `CMakeLists.txt` from unversioned baseline to `1.0.1` while keeping internal CLI/test targets (`portraitflow_tests`, `portraitflow_bench`, `portraitflow_demo`, `portraitflow_batch`) linked against `PortraitFlow::PortraitFlow` (`portraitflow_static` when shared build is enabled).
+- Updated `README.md` with v1.0.1 embedding quickstart, installation instructions, updated directory layout, and links to `EMBEDDING.md` and `CHANGELOG.md` while preserving external-dependency boundary disclosures.
+
+## [1.0.0] - 2026-12-07
+
+Baseline P0–P4 engine release spanning initial commit `5a274cc` through `556d3da` (internal C++17 `libPortraitFlow` core library, CLI benchmark/demo/batch tools, and CTest verification suite).
+
+### Added
+- **Core DAG Graph, Tiling & Resource Pooling** (`5a274cc`):
+  - Implemented `ComputeGraph` with cycle detection, Kahn topological sorting, dead-branch pruning (`required_subgraph`), fine-grained dirty propagation, zero-copy `set_enabled` bypass, dynamic node reordering, and immutable read-only `SourceNode`.
+  - Implemented `TileScheduler` with reverse-topological `halo_radius` ROI propagation for zero-seam arbitrary-tile execution and 100% original-pixel ROI rendering.
+  - Implemented `HostBufferPool`, `ImageBuffer` (`HostOnly` / `DeviceOnly` / `Synced` residency), `ThreadPool`, and `PortraitSession` unifying preview, ROI, and full-resolution export semantics.
+- **P0 Critical-Path Profiling & Bottleneck Analysis** (`b5c6a88`):
+  - Added segmented timing accounting (`H2D`, `Compute`, `Composite`, `Sync Wait`, `D2H`, `Graph Overhead`) and OpenCL `CL_QUEUE_PROFILING_ENABLE` hardware kernel timers (`docs/p0-bottleneck-analysis.md`).
+- **P1 Heterogeneous Compute Backends** (`5a274cc`, `43aab67`):
+  - Implemented multi-threaded CPU reference backend, runtime-loaded OpenCL GPU backend (`OpenCL.dll` / `libOpenCL.so.1`, `OpenCLBufferPool`, zero intermediate readback, `clEnqueueReadBufferRect` ROI readback), and runtime-loaded Vulkan Compute backend (`vulkan-1.dll` / `libvulkan.so.1`, `FetchContent` `Vulkan-Headers`, pre-validated SPIR-V shaders, `HOST_CACHED` staging, `VkQueryPool` timestamps) with 3-backend numerical parity.
+- **P1.5 & P2 Operators, Fusion, Image I/O & CNN Face Analysis** (`5a274cc`, `ba87fae`):
+  - Implemented shared `FrequencySplitNode` / `FrequencyMergeNode` texture chain (`SkinSmoothing`, `TextureEnhance`, `Hydration`), 4 mask-aware color operators (`SkinTone`, `Whitening`, `Rosiness`, `Brightening`), and 3 Wendland C2 + Catmull-Rom bicubic geometry warp operators (`FaceSlim`, `FacialFeature`, `BodySlim`).
+  - Added contiguous kernel operator fusion (`ExecuteOptions::enable_fusion`) across CPU, OpenCL, and Vulkan.
+  - Integrated `stb` (JPEG/PNG/BMP/TGA), `libtiff v4.7.1`, `LibRaw 0.22.3` (16-bit RAW/DNG decode), and `ShiqiYu/libfacedetection` CNN face/5-landmark detection and semantic mask generation (`FaceAnalysisNode`).
+- **P3 Production Pipeline Features** (`7f3f360`):
+  - Added lossless `nlohmann/json` (`v3.12.0`) session serialization and deserialization (`serialize_session_json` / `deserialize_session_json`).
+  - Integrated static `Little-CMS` (`lcms2.20`) `LinearSRGB` / `sRGB` / `DisplayP3` color management with PNG (`iCCP`), JPEG (`APP2`), and TIFF (`TIFFTAG_ICCPROFILE`) ICC profile embedding and parsing.
+  - Added `MultiLevelCache` (L1 decoded source / L2 face analysis & masks / L3 rendered outputs) with Spec 4.3 upstream revision invalidation (`l3_stale_rejects`).
+  - Added `AsyncTaskScheduler` (`InteractivePreview > Thumbnail > BatchExport` priority preemption + `supersede_key` cancellation), `BatchProcessor` with L1/L2 prefetching (`examples/batch_main.cpp`), and `HostBufferPool::ensure_host_backing` pooled readback optimization.
+- **P4 Evaluation & Clean-Clone Verification** (`556d3da`):
+  - Completed isolated Halide `22.1.0` benchmark evaluation (`docs/p4-halide-evaluation.md`), documenting why native Vulkan/OpenCL backends remain preferred over Halide.
+  - Verified clean-clone zero-preinstall `FetchContent` build and `28/28` CTest suite (`docs/clean-build-verification.md`), full benchmark report (`docs/benchmark-results.md`), and autonomous engineering decisions (`docs/decisions.md`).
+
+---
+
+> **Reminder for Future Maintainers:** Never skip updating `CHANGELOG.md` when bumping `PORTRAITFLOW_VERSION_*` in `include/portraitflow/export.h` and `CMakeLists.txt`. Every release commit must leave `CHANGELOG.md` complete and dated in Keep a Changelog format.

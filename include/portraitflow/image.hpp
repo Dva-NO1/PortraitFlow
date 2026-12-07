@@ -18,6 +18,17 @@ enum class SyncState {
     Synced = 3
 };
 
+struct HostAllocator {
+    using AllocFn = void* (*)(void* user_data, size_t size, size_t alignment);
+    using FreeFn = void (*)(void* user_data, void* ptr, size_t size, size_t alignment);
+
+    AllocFn alloc = nullptr;
+    FreeFn free = nullptr;
+    void* user_data = nullptr;
+
+    bool is_custom() const { return alloc != nullptr && free != nullptr; }
+};
+
 class DeviceBufferHandle {
 public:
     virtual ~DeviceBufferHandle() = default;
@@ -32,13 +43,18 @@ public:
     ImageBuffer(int32_t width, int32_t height, int32_t channels = 4,
                 float* host_ptr = nullptr, size_t capacity_floats = 0,
                 HostReleaser releaser = nullptr);
+    ImageBuffer(int32_t width, int32_t height, int32_t channels,
+                HostAllocator allocator);
     ~ImageBuffer();
 
     ImageBuffer(const ImageBuffer&) = delete;
     ImageBuffer& operator=(const ImageBuffer&) = delete;
 
     static std::shared_ptr<ImageBuffer> create(int32_t width, int32_t height, int32_t channels = 4);
+    static std::shared_ptr<ImageBuffer> create(int32_t width, int32_t height, int32_t channels,
+                                               const HostAllocator& allocator);
     std::shared_ptr<ImageBuffer> clone() const;
+    const HostAllocator& host_allocator() const { return host_allocator_; }
 
     int32_t width() const { return width_; }
     int32_t height() const { return height_; }
@@ -83,6 +99,7 @@ private:
     mutable size_t capacity_floats_ = 0;
     mutable HostReleaser host_releaser_;
     mutable bool owns_raw_host_ = false;
+    HostAllocator host_allocator_;
 
     mutable SyncState sync_state_ = SyncState::Empty;
     mutable std::shared_ptr<DeviceBufferHandle> device_handle_;
@@ -94,11 +111,13 @@ using ConstImagePtr = std::shared_ptr<const ImageBuffer>;
 class HostBufferPool {
 public:
     HostBufferPool() = default;
+    explicit HostBufferPool(HostAllocator allocator);
     ~HostBufferPool();
 
     HostBufferPool(const HostBufferPool&) = delete;
     HostBufferPool& operator=(const HostBufferPool&) = delete;
 
+    const HostAllocator& allocator() const { return allocator_; }
     ImagePtr acquire(int32_t width, int32_t height, int32_t channels = 4, bool allocate_host = true);
     void ensure_host_backing(const ImageBuffer& buf);
     void clear();
@@ -108,6 +127,7 @@ public:
 private:
     void release_buffer(float* ptr, size_t capacity_floats);
 
+    HostAllocator allocator_;
     mutable std::mutex mutex_;
     std::unordered_map<size_t, std::vector<float*>> free_lists_;
     MemoryStats stats_;

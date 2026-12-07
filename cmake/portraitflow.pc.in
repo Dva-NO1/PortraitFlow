@@ -1,0 +1,11 @@
+prefix=@PORTRAITFLOW_PC_PREFIX@
+exec_prefix=${prefix}
+libdir=@PORTRAITFLOW_PC_LIBDIR@
+includedir=@PORTRAITFLOW_PC_INCLUDEDIR@
+
+Name: PortraitFlow
+Description: GPU-accelerated non-destructive portrait image processing engine
+Version: @PROJECT_VERSION@
+Libs: -L${libdir} -lPortraitFlow
+Libs.private: @PORTRAITFLOW_PC_LIBS_PRIVATE@
+Cflags: -I${includedir}@PORTRAITFLOW_PC_CFLAGS@

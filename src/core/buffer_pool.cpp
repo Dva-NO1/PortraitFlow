@@ -17,11 +17,18 @@ namespace {
 
 constexpr size_t kPoolAlignment = 64;
 
-float* pool_aligned_alloc(size_t float_count) {
+float* pool_aligned_alloc(size_t float_count, const HostAllocator& allocator) {
     if (float_count == 0) {
         return nullptr;
     }
     const size_t bytes = float_count * sizeof(float);
+    if (allocator.is_custom()) {
+        void* ptr = allocator.alloc(allocator.user_data, bytes, kPoolAlignment);
+        if (!ptr) {
+            throw std::bad_alloc();
+        }
+        return static_cast<float*>(ptr);
+    }
 #if defined(_WIN32)
     void* ptr = _aligned_malloc(bytes, kPoolAlignment);
     if (!ptr) {
@@ -37,8 +44,12 @@ float* pool_aligned_alloc(size_t float_count) {
 #endif
 }
 
-void pool_aligned_free(float* ptr) {
+void pool_aligned_free(float* ptr, size_t capacity_floats, const HostAllocator& allocator) {
     if (!ptr) {
+        return;
+    }
+    if (allocator.is_custom()) {
+        allocator.free(allocator.user_data, ptr, capacity_floats * sizeof(float), kPoolAlignment);
         return;
     }
 #if defined(_WIN32)
@@ -86,6 +97,8 @@ PoolRegistry& pool_registry() {
 
 }  // namespace
 
+HostBufferPool::HostBufferPool(HostAllocator allocator) : allocator_(allocator) {}
+
 HostBufferPool::~HostBufferPool() {
     if (auto token = pool_registry().detach(this)) {
         std::lock_guard<std::mutex> life_lock(token->mutex);
@@ -96,7 +109,7 @@ HostBufferPool::~HostBufferPool() {
 
 ImagePtr HostBufferPool::acquire(int32_t width, int32_t height, int32_t channels, bool allocate_host) {
     if (!allocate_host || width <= 0 || height <= 0 || channels <= 0) {
-        return std::make_shared<ImageBuffer>(width, height, channels, nullptr, 0, nullptr);
+        return std::make_shared<ImageBuffer>(width, height, channels, allocator_);
     }
 
     const size_t needed =
@@ -117,7 +130,7 @@ ImagePtr HostBufferPool::acquire(int32_t width, int32_t height, int32_t channels
     }
 
     if (ptr == nullptr) {
-        ptr = pool_aligned_alloc(capacity_floats);
+        ptr = pool_aligned_alloc(capacity_floats, allocator_);
         std::lock_guard<std::mutex> lock(mutex_);
         ++stats_.pool_misses;
         ++stats_.total_allocations;
@@ -129,7 +142,8 @@ ImagePtr HostBufferPool::acquire(int32_t width, int32_t height, int32_t channels
     }
 
     auto token = pool_registry().get_or_create(this);
-    ImageBuffer::HostReleaser releaser = [this, token](float* released_ptr, size_t cap) {
+    const HostAllocator alloc_copy = allocator_;
+    ImageBuffer::HostReleaser releaser = [this, token, alloc_copy](float* released_ptr, size_t cap) {
         if (!released_ptr) {
             return;
         }
@@ -137,11 +151,16 @@ ImagePtr HostBufferPool::acquire(int32_t width, int32_t height, int32_t channels
         if (token->alive) {
             this->release_buffer(released_ptr, cap);
         } else {
-            pool_aligned_free(released_ptr);
+            pool_aligned_free(released_ptr, cap, alloc_copy);
         }
     };
 
-    return std::make_shared<ImageBuffer>(width, height, channels, ptr, capacity_floats, std::move(releaser));
+    try {
+        return std::make_shared<ImageBuffer>(width, height, channels, ptr, capacity_floats, std::move(releaser));
+    } catch (...) {
+        release_buffer(ptr, capacity_floats);
+        throw;
+    }
 }
 
 void HostBufferPool::ensure_host_backing(const ImageBuffer& buf) {
@@ -168,7 +187,7 @@ void HostBufferPool::ensure_host_backing(const ImageBuffer& buf) {
     }
 
     if (ptr == nullptr) {
-        ptr = pool_aligned_alloc(capacity_floats);
+        ptr = pool_aligned_alloc(capacity_floats, allocator_);
         std::lock_guard<std::mutex> lock(mutex_);
         ++stats_.pool_misses;
         ++stats_.total_allocations;
@@ -180,7 +199,8 @@ void HostBufferPool::ensure_host_backing(const ImageBuffer& buf) {
     }
 
     auto token = pool_registry().get_or_create(this);
-    ImageBuffer::HostReleaser releaser = [this, token](float* released_ptr, size_t cap) {
+    const HostAllocator alloc_copy = allocator_;
+    ImageBuffer::HostReleaser releaser = [this, token, alloc_copy](float* released_ptr, size_t cap) {
         if (!released_ptr) {
             return;
         }
@@ -188,16 +208,12 @@ void HostBufferPool::ensure_host_backing(const ImageBuffer& buf) {
         if (token->alive) {
             this->release_buffer(released_ptr, cap);
         } else {
-            pool_aligned_free(released_ptr);
+            pool_aligned_free(released_ptr, cap, alloc_copy);
         }
     };
 
     if (!buf.attach_host_memory(ptr, capacity_floats, std::move(releaser))) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        free_lists_[capacity_floats].push_back(ptr);
-        if (stats_.in_use_buffers > 0) {
-            --stats_.in_use_buffers;
-        }
+        release_buffer(ptr, capacity_floats);
     }
 }
 
@@ -212,9 +228,10 @@ void HostBufferPool::release_buffer(float* ptr, size_t capacity_floats) {
 void HostBufferPool::clear() {
     std::lock_guard<std::mutex> lock(mutex_);
     for (auto& kv : free_lists_) {
-        const uint64_t entry_bytes = static_cast<uint64_t>(kv.first) * sizeof(float);
+        const size_t capacity_floats = kv.first;
+        const uint64_t entry_bytes = static_cast<uint64_t>(capacity_floats) * sizeof(float);
         for (float* ptr : kv.second) {
-            pool_aligned_free(ptr);
+            pool_aligned_free(ptr, capacity_floats, allocator_);
             if (stats_.current_bytes >= entry_bytes) {
                 stats_.current_bytes -= entry_bytes;
             } else {

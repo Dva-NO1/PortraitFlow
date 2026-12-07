@@ -1,0 +1,34 @@
+# Build directories
+build/
+build-*/
+out/
+cmake-build-*/
+.cmake/
+
+# Compiled binaries and artifacts
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.dll
+*.dylib
+*.exe
+*.pdb
+*.ilk
+*.exp
+
+# IDE and OS files
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+.DS_Store
+Thumbs.db
+
+# Local workspace metadata & generated demo images
+.clawbridge-project.json
+*.ppm
+*.pgm
+*.png

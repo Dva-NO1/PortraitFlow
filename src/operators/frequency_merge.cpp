@@ -1,0 +1,31 @@
+#include "portraitflow/operators.hpp"
+
+#include <stdexcept>
+#include <utility>
+
+namespace portraitflow {
+
+FrequencyMergeNode::FrequencyMergeNode(std::string name, float opacity)
+    : Node(std::move(name), "FrequencyMerge") {
+    params_["opacity"] = opacity;
+}
+
+void FrequencyMergeNode::execute(const NodeExecutionContext& ctx) {
+    ConstImagePtr in_low = ctx.get_input("low");
+    ConstImagePtr in_high = ctx.get_input("high");
+    if (!in_low || !in_high) {
+        throw std::runtime_error("FrequencyMergeNode '" + name_ + "': missing 'low' or 'high' input");
+    }
+    if (in_low->width() != in_high->width() || in_low->height() != in_high->height()) {
+        throw std::runtime_error("FrequencyMergeNode '" + name_ + "': low/high dimensions mismatch");
+    }
+
+    FrequencyMergeParams params;
+    params.opacity = get_param_float(params_, "opacity", 1.0f);
+
+    ImagePtr out_img = ctx.allocate_output(in_low->width(), in_low->height());
+    ctx.backend.frequency_merge(*in_low, *in_high, *out_img, params, ctx.tile_size, ctx.roi);
+    ctx.outputs["image"] = std::move(out_img);
+}
+
+}  // namespace portraitflow

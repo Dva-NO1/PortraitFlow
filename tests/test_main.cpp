@@ -1,0 +1,115 @@
+#include <chrono>
+#include <exception>
+#include <iomanip>
+#include <iostream>
+#include <string>
+#include <vector>
+
+namespace portraitflow_tests {
+
+// tests/test_graph_incremental.cpp
+void test_dag_cycle_detection_and_topological_order();
+void test_non_destructive_source_immutability();
+void test_incremental_recomputation_and_sibling_isolation();
+void test_enable_disable_bypass();
+void test_node_reordering();
+
+// tests/test_tiling.cpp
+void test_tile_scheduler_partition();
+void test_cpu_tiling_zero_seam();
+void test_roi_crop_consistency();
+void test_opencl_tiling_zero_seam();
+
+// tests/test_memory_pool.cpp
+void test_host_buffer_pool_reuse();
+void test_graph_host_pool_reuse_and_bounded_peak();
+void test_opencl_pool_reuse_and_gpu_residency();
+
+// tests/test_operators_backends.cpp
+void test_p15_operators_effect_and_identity();
+void test_vulkan_honest_stub();
+void test_session_preview_and_export_consistency();
+void test_opencl_cpu_numerical_parity();
+
+}  // namespace portraitflow_tests
+
+int main() {
+    struct TestCase {
+        const char* name;
+        void (*fn)();
+    };
+
+    const std::vector<TestCase> tests = {
+        {"graph/dag_cycle_detection_and_topological_order",
+         &portraitflow_tests::test_dag_cycle_detection_and_topological_order},
+        {"graph/non_destructive_source_immutability",
+         &portraitflow_tests::test_non_destructive_source_immutability},
+        {"graph/incremental_recomputation_and_sibling_isolation",
+         &portraitflow_tests::test_incremental_recomputation_and_sibling_isolation},
+        {"graph/enable_disable_bypass",
+         &portraitflow_tests::test_enable_disable_bypass},
+        {"graph/node_reordering",
+         &portraitflow_tests::test_node_reordering},
+
+        {"tiling/tile_scheduler_partition",
+         &portraitflow_tests::test_tile_scheduler_partition},
+        {"tiling/cpu_tiling_zero_seam",
+         &portraitflow_tests::test_cpu_tiling_zero_seam},
+        {"tiling/roi_crop_consistency",
+         &portraitflow_tests::test_roi_crop_consistency},
+        {"tiling/opencl_tiling_zero_seam",
+         &portraitflow_tests::test_opencl_tiling_zero_seam},
+
+        {"memory_pool/host_buffer_pool_reuse",
+         &portraitflow_tests::test_host_buffer_pool_reuse},
+        {"memory_pool/graph_host_pool_reuse_and_bounded_peak",
+         &portraitflow_tests::test_graph_host_pool_reuse_and_bounded_peak},
+        {"memory_pool/opencl_pool_reuse_and_gpu_residency",
+         &portraitflow_tests::test_opencl_pool_reuse_and_gpu_residency},
+
+        {"operators_backends/p15_operators_effect_and_identity",
+         &portraitflow_tests::test_p15_operators_effect_and_identity},
+        {"operators_backends/vulkan_honest_stub",
+         &portraitflow_tests::test_vulkan_honest_stub},
+        {"operators_backends/session_preview_and_export_consistency",
+         &portraitflow_tests::test_session_preview_and_export_consistency},
+        {"operators_backends/opencl_cpu_numerical_parity",
+         &portraitflow_tests::test_opencl_cpu_numerical_parity},
+    };
+
+    std::cout << "=== PortraitFlow Unit Test Suite (" << tests.size() << " tests) ===\n";
+
+    int passed = 0;
+    int failed = 0;
+    const auto suite_start = std::chrono::steady_clock::now();
+
+    for (const auto& tc : tests) {
+        const auto t0 = std::chrono::steady_clock::now();
+        try {
+            tc.fn();
+            const auto t1 = std::chrono::steady_clock::now();
+            const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            std::cout << "[PASS] " << tc.name << " (" << std::fixed << std::setprecision(2)
+                      << ms << " ms)\n";
+            ++passed;
+        } catch (const std::exception& ex) {
+            const auto t1 = std::chrono::steady_clock::now();
+            const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            std::cerr << "[FAIL] " << tc.name << " (" << std::fixed << std::setprecision(2)
+                      << ms << " ms): " << ex.what() << "\n";
+            ++failed;
+        } catch (...) {
+            std::cerr << "[FAIL] " << tc.name << ": unknown non-std exception\n";
+            ++failed;
+        }
+    }
+
+    const auto suite_end = std::chrono::steady_clock::now();
+    const double total_ms = std::chrono::duration<double, std::milli>(suite_end - suite_start).count();
+
+    std::cout << "=== Summary: " << passed << " passed, " << failed << " failed, "
+              << tests.size() << " total (" << std::fixed << std::setprecision(2)
+              << total_ms << " ms) ===\n";
+
+    return failed == 0 ? 0 : 1;
+}

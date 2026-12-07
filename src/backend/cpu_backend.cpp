@@ -39,6 +39,130 @@ inline float skin_weight(float r, float g, float b) {
     return clampf(rg * gb * rb * lum_w, 0.0f, 1.0f);
 }
 
+inline float protect_mask(float r, float g, float b, bool has_mask, float mask_val, float skin_protect) {
+    const float sw = skin_weight(r, g, b);
+    const float sp = clampf(skin_protect, 0.0f, 1.0f);
+    if (has_mask) {
+        const float gate = clampf(mask_val, 0.0f, 1.0f);
+        return gate * ((1.0f - sp) + sp * (0.35f + 0.65f * sw));
+    }
+    return (1.0f - sp) + sp * sw;
+}
+
+inline void apply_texture_enhance_pixel(float& lr, float& lg, float& lb,
+                                        float& hr, float& hg, float& hb,
+                                        float strength, float micro_contrast, float halo_k) {
+    const float h_mag = std::sqrt(hr * hr + hg * hg + hb * hb);
+    const float knee = 1.0f / (1.0f + h_mag * halo_k);
+    const float gain = std::max(0.0f, 1.0f + strength * knee);
+    hr *= gain;
+    hg *= gain;
+    hb *= gain;
+
+    const float lum = luma(lr, lg, lb);
+    const float lc = clampf(lum, 0.0f, 1.0f);
+    const float mid = 4.0f * lc * (1.0f - lc);
+    const float s_curve = (lum - 0.5f) * mid * micro_contrast * 0.25f;
+    const float chroma = micro_contrast * 0.08f * mid;
+
+    lr = clampf(lr + s_curve + (lr - lum) * chroma, 0.0f, 1.0f);
+    lg = clampf(lg + s_curve + (lg - lum) * chroma, 0.0f, 1.0f);
+    lb = clampf(lb + s_curve + (lb - lum) * chroma, 0.0f, 1.0f);
+}
+
+inline void apply_hydration_pixel(float& lr, float& lg, float& lb,
+                                  float& hr, float& hg, float& hb,
+                                  float strength, float glow, float warmth) {
+    const float lum = luma(lr, lg, lb);
+    const float mask = 0.25f + 0.75f * skin_weight(lr, lg, lb);
+    const float s = strength * mask;
+    const float sheen = smoothstep(0.22f, 0.72f, lum) * (1.0f - smoothstep(0.78f, 0.99f, lum));
+    const float glow_add = s * glow * sheen * 0.14f;
+
+    lr = clampf(lr + glow_add + warmth * 0.06f * s, 0.0f, 1.0f);
+    lg = clampf(lg + glow_add * 0.96f + warmth * 0.015f * s, 0.0f, 1.0f);
+    lb = clampf(lb + glow_add * 0.94f - warmth * 0.03f * s, 0.0f, 1.0f);
+
+    const float pos_h = std::max(0.0f, luma(hr, hg, hb));
+    const float spec_boost = 1.0f + s * glow * smoothstep(0.005f, 0.05f, pos_h) * 0.35f;
+    hr *= spec_boost;
+    hg *= spec_boost;
+    hb *= spec_boost;
+}
+
+inline void apply_skin_tone_pixel(float& r, float& g, float& b,
+                                  bool has_mask, float mask_val,
+                                  const SkinToneParams& params) {
+    const float mw = protect_mask(r, g, b, has_mask, mask_val, params.skin_protect);
+    const float lum = luma(r, g, b);
+    const float even_k = clampf(params.evenness, 0.0f, 1.0f) * mw * 0.35f;
+    const float er = r + (clampf(lum * 1.12f, 0.0f, 1.0f) - r) * even_k;
+    const float eg = g + (clampf(lum * 0.96f, 0.0f, 1.0f) - g) * even_k;
+    const float eb = b + (clampf(lum * 0.84f, 0.0f, 1.0f) - b) * even_k;
+
+    const float h = params.hue_shift * mw * 0.16f;
+    const float w = params.warmth * mw * 0.14f;
+    const float sat = 1.0f + params.saturation * mw * 0.55f;
+
+    const float r1 = er + w * 0.85f + h * 0.50f;
+    const float g1 = eg + w * 0.10f - h * 0.45f;
+    const float b1 = eb - w * 0.75f + h * 0.15f;
+    const float l1 = luma(r1, g1, b1);
+
+    r = clampf(l1 + (r1 - l1) * sat, 0.0f, 1.0f);
+    g = clampf(l1 + (g1 - l1) * sat, 0.0f, 1.0f);
+    b = clampf(l1 + (b1 - l1) * sat, 0.0f, 1.0f);
+}
+
+inline void apply_whitening_pixel(float& r, float& g, float& b,
+                                  bool has_mask, float mask_val,
+                                  const WhiteningParams& params) {
+    const float mw = protect_mask(r, g, b, has_mask, mask_val, params.skin_protect);
+    const float s = clampf(params.strength, 0.0f, 1.0f) * mw;
+    const float dy = clampf(params.deyellow, 0.0f, 1.0f) * mw;
+    const float lum = luma(r, g, b);
+    const float lift = s * 0.22f * (1.0f - clampf(lum, 0.0f, 1.0f)) *
+                       (0.35f + 0.65f * smoothstep(0.04f, 0.25f, lum));
+    const float y_ex = std::max(0.0f, 0.5f * (r + g) - b);
+    const float de_y = dy * 0.28f * y_ex;
+
+    r = clampf(r + lift * 0.96f - de_y * 0.25f, 0.0f, 1.0f);
+    g = clampf(g + lift * 0.98f - de_y * 0.15f, 0.0f, 1.0f);
+    b = clampf(b + lift * 1.08f + de_y * 0.75f, 0.0f, 1.0f);
+}
+
+inline void apply_rosiness_pixel(float& r, float& g, float& b,
+                                 bool has_mask, float mask_val,
+                                 const RosinessParams& params) {
+    const float mw = protect_mask(r, g, b, has_mask, mask_val, params.skin_protect);
+    const float lc = clampf(luma(r, g, b), 0.0f, 1.0f);
+    const float mid = 4.0f * lc * (1.0f - lc);
+    const float s = clampf(params.strength, 0.0f, 1.0f) * mw *
+                    (0.55f + 0.45f * mid) *
+                    (1.0f + 0.35f * clampf(params.cheek_focus, 0.0f, 1.0f));
+
+    r = clampf(r + s * 0.12f * (1.0f - r * 0.5f), 0.0f, 1.0f);
+    g = clampf(g - s * 0.025f * g, 0.0f, 1.0f);
+    b = clampf(b + s * 0.030f * (1.0f - b * 0.5f), 0.0f, 1.0f);
+}
+
+inline void apply_brightening_pixel(float& r, float& g, float& b,
+                                    bool has_mask, float mask_val,
+                                    const BrighteningParams& params) {
+    const float mw = protect_mask(r, g, b, has_mask, mask_val, params.skin_protect);
+    const float lum = clampf(luma(r, g, b), 0.0f, 1.0f);
+    const float s = clampf(params.strength, -1.0f, 1.0f) * mw;
+    const float sh = clampf(params.shadow_lift, 0.0f, 1.0f) * mw;
+    const float hp = clampf(params.highlight_protect, 0.0f, 1.0f);
+    const float hl_damp = 1.0f - hp * smoothstep(0.55f, 0.98f, lum);
+    const float sh_boost = sh * 0.24f * (1.0f - lum) * (1.0f - lum);
+    const float ev_gain = (s >= 0.0f) ? (1.0f + s * 0.55f * hl_damp) : (1.0f / (1.0f - s * 0.65f));
+
+    r = clampf(r * ev_gain + sh_boost, 0.0f, 1.0f);
+    g = clampf(g * ev_gain + sh_boost, 0.0f, 1.0f);
+    b = clampf(b * ev_gain + sh_boost, 0.0f, 1.0f);
+}
+
 std::vector<float> build_gaussian_weights(float sigma, int32_t radius) {
     std::vector<float> weights(static_cast<size_t>(2 * radius + 1), 0.0f);
     if (radius <= 0) {
@@ -399,35 +523,28 @@ public:
                 for (int32_t x = rect.x; x < rect.right(); ++x) {
                     const size_t idx = (row_off + static_cast<size_t>(x)) * 4;
 
-                    const float hr = in_high_ptr[idx + 0];
-                    const float hg = in_high_ptr[idx + 1];
-                    const float hb = in_high_ptr[idx + 2];
-                    const float ha = in_high_ptr[idx + 3];
-
-                    const float h_mag = std::sqrt(hr * hr + hg * hg + hb * hb);
-                    const float knee = 1.0f / (1.0f + h_mag * halo_k);
-                    const float gain = std::max(0.0f, 1.0f + strength * knee);
-
-                    out_high_ptr[idx + 0] = hr * gain;
-                    out_high_ptr[idx + 1] = hg * gain;
-                    out_high_ptr[idx + 2] = hb * gain;
-                    out_high_ptr[idx + 3] = ha;
-
-                    const float lr = in_low_ptr[idx + 0];
-                    const float lg = in_low_ptr[idx + 1];
-                    const float lb = in_low_ptr[idx + 2];
+                    float lr = in_low_ptr[idx + 0];
+                    float lg = in_low_ptr[idx + 1];
+                    float lb = in_low_ptr[idx + 2];
                     const float la = in_low_ptr[idx + 3];
 
-                    const float lum = luma(lr, lg, lb);
-                    const float lc = clampf(lum, 0.0f, 1.0f);
-                    const float mid = 4.0f * lc * (1.0f - lc);
-                    const float s_curve = (lum - 0.5f) * mid * micro_contrast * 0.25f;
-                    const float chroma = micro_contrast * 0.08f * mid;
+                    float hr = in_high_ptr[idx + 0];
+                    float hg = in_high_ptr[idx + 1];
+                    float hb = in_high_ptr[idx + 2];
+                    const float ha = in_high_ptr[idx + 3];
 
-                    out_low_ptr[idx + 0] = clampf(lr + s_curve + (lr - lum) * chroma, 0.0f, 1.0f);
-                    out_low_ptr[idx + 1] = clampf(lg + s_curve + (lg - lum) * chroma, 0.0f, 1.0f);
-                    out_low_ptr[idx + 2] = clampf(lb + s_curve + (lb - lum) * chroma, 0.0f, 1.0f);
+                    apply_texture_enhance_pixel(lr, lg, lb, hr, hg, hb,
+                                                strength, micro_contrast, halo_k);
+
+                    out_low_ptr[idx + 0] = lr;
+                    out_low_ptr[idx + 1] = lg;
+                    out_low_ptr[idx + 2] = lb;
                     out_low_ptr[idx + 3] = la;
+
+                    out_high_ptr[idx + 0] = hr;
+                    out_high_ptr[idx + 1] = hg;
+                    out_high_ptr[idx + 2] = hb;
+                    out_high_ptr[idx + 3] = ha;
                 }
             }
         });
@@ -476,33 +593,26 @@ public:
                 for (int32_t x = rect.x; x < rect.right(); ++x) {
                     const size_t idx = (row_off + static_cast<size_t>(x)) * 4;
 
-                    const float lr = in_low_ptr[idx + 0];
-                    const float lg = in_low_ptr[idx + 1];
-                    const float lb = in_low_ptr[idx + 2];
+                    float lr = in_low_ptr[idx + 0];
+                    float lg = in_low_ptr[idx + 1];
+                    float lb = in_low_ptr[idx + 2];
                     const float la = in_low_ptr[idx + 3];
 
-                    const float lum = luma(lr, lg, lb);
-                    const float mask = 0.25f + 0.75f * skin_weight(lr, lg, lb);
-                    const float s = strength * mask;
-                    const float sheen = smoothstep(0.22f, 0.72f, lum) * (1.0f - smoothstep(0.78f, 0.99f, lum));
-                    const float glow_add = s * glow * sheen * 0.14f;
-
-                    out_low_ptr[idx + 0] = clampf(lr + glow_add + warmth * 0.06f * s, 0.0f, 1.0f);
-                    out_low_ptr[idx + 1] = clampf(lg + glow_add * 0.96f + warmth * 0.015f * s, 0.0f, 1.0f);
-                    out_low_ptr[idx + 2] = clampf(lb + glow_add * 0.94f - warmth * 0.03f * s, 0.0f, 1.0f);
-                    out_low_ptr[idx + 3] = la;
-
-                    const float hr = in_high_ptr[idx + 0];
-                    const float hg = in_high_ptr[idx + 1];
-                    const float hb = in_high_ptr[idx + 2];
+                    float hr = in_high_ptr[idx + 0];
+                    float hg = in_high_ptr[idx + 1];
+                    float hb = in_high_ptr[idx + 2];
                     const float ha = in_high_ptr[idx + 3];
 
-                    const float pos_h = std::max(0.0f, luma(hr, hg, hb));
-                    const float spec_boost = 1.0f + s * glow * smoothstep(0.005f, 0.05f, pos_h) * 0.35f;
+                    apply_hydration_pixel(lr, lg, lb, hr, hg, hb, strength, glow, warmth);
 
-                    out_high_ptr[idx + 0] = hr * spec_boost;
-                    out_high_ptr[idx + 1] = hg * spec_boost;
-                    out_high_ptr[idx + 2] = hb * spec_boost;
+                    out_low_ptr[idx + 0] = lr;
+                    out_low_ptr[idx + 1] = lg;
+                    out_low_ptr[idx + 2] = lb;
+                    out_low_ptr[idx + 3] = la;
+
+                    out_high_ptr[idx + 0] = hr;
+                    out_high_ptr[idx + 1] = hg;
+                    out_high_ptr[idx + 2] = hb;
                     out_high_ptr[idx + 3] = ha;
                 }
             }
@@ -570,7 +680,376 @@ public:
         out_image.mark_host_modified();
     }
 
+    void skin_tone(const ImageBuffer& src,
+                   const ImageBuffer* mask,
+                   ImageBuffer& out_image,
+                   const SkinToneParams& params,
+                   int32_t tile_size,
+                   const Rect& roi) override {
+        run_color_op(src, mask, out_image, "CpuBackend::skin_tone", tile_size, roi,
+                     [&](float& r, float& g, float& b, bool has_mask, float mask_val) {
+                         apply_skin_tone_pixel(r, g, b, has_mask, mask_val, params);
+                     });
+    }
+
+    void whitening(const ImageBuffer& src,
+                   const ImageBuffer* mask,
+                   ImageBuffer& out_image,
+                   const WhiteningParams& params,
+                   int32_t tile_size,
+                   const Rect& roi) override {
+        run_color_op(src, mask, out_image, "CpuBackend::whitening", tile_size, roi,
+                     [&](float& r, float& g, float& b, bool has_mask, float mask_val) {
+                         apply_whitening_pixel(r, g, b, has_mask, mask_val, params);
+                     });
+    }
+
+    void rosiness(const ImageBuffer& src,
+                  const ImageBuffer* mask,
+                  ImageBuffer& out_image,
+                  const RosinessParams& params,
+                  int32_t tile_size,
+                  const Rect& roi) override {
+        run_color_op(src, mask, out_image, "CpuBackend::rosiness", tile_size, roi,
+                     [&](float& r, float& g, float& b, bool has_mask, float mask_val) {
+                         apply_rosiness_pixel(r, g, b, has_mask, mask_val, params);
+                     });
+    }
+
+    void brightening(const ImageBuffer& src,
+                     const ImageBuffer* mask,
+                     ImageBuffer& out_image,
+                     const BrighteningParams& params,
+                     int32_t tile_size,
+                     const Rect& roi) override {
+        run_color_op(src, mask, out_image, "CpuBackend::brightening", tile_size, roi,
+                     [&](float& r, float& g, float& b, bool has_mask, float mask_val) {
+                         apply_brightening_pixel(r, g, b, has_mask, mask_val, params);
+                     });
+    }
+
+    void warp_bicubic(const ImageBuffer& src,
+                      ImageBuffer& out_image,
+                      const WarpParams& params,
+                      int32_t tile_size,
+                      const Rect& roi) override {
+        if (!out_image.has_host_memory()) out_image.allocate_host_memory();
+        validate_rgba(src, "CpuBackend::warp_bicubic", "src");
+        validate_rgba(out_image, "CpuBackend::warp_bicubic", "out_image");
+        validate_same_size(src, out_image, "CpuBackend::warp_bicubic");
+
+        const int32_t W = src.width();
+        const int32_t H = src.height();
+        if (W <= 0 || H <= 0) return;
+
+        const std::vector<Tile> tiles = TileScheduler::partition(W, H, tile_size, 0, roi);
+        if (tiles.empty()) return;
+
+        const float* src_ptr = src.host_data();
+        float* out_ptr = out_image.host_data();
+
+        if (params.control_points.empty()) {
+            pool_->parallel_for(tiles.size(), [&](size_t t_idx) {
+                const Rect& rect = tiles[t_idx].output_rect;
+                for (int32_t y = rect.y; y < rect.bottom(); ++y) {
+                    const size_t row_off = static_cast<size_t>(y) * static_cast<size_t>(W);
+                    for (int32_t x = rect.x; x < rect.right(); ++x) {
+                        const size_t idx = (row_off + static_cast<size_t>(x)) * 4;
+                        out_ptr[idx + 0] = src_ptr[idx + 0];
+                        out_ptr[idx + 1] = src_ptr[idx + 1];
+                        out_ptr[idx + 2] = src_ptr[idx + 2];
+                        out_ptr[idx + 3] = src_ptr[idx + 3];
+                    }
+                }
+            });
+            out_image.mark_host_modified();
+            return;
+        }
+
+        const float inv_w = 1.0f / static_cast<float>(W);
+        const float inv_h = 1.0f / static_cast<float>(H);
+        const float fw = static_cast<float>(W);
+        const float fh = static_cast<float>(H);
+        const float aspect = fw / static_cast<float>(std::max<int32_t>(1, H));
+        const std::vector<WarpControlPoint>& pts = params.control_points;
+
+        pool_->parallel_for(tiles.size(), [&](size_t t_idx) {
+            const Rect& rect = tiles[t_idx].output_rect;
+            for (int32_t y = rect.y; y < rect.bottom(); ++y) {
+                const size_t row_off = static_cast<size_t>(y) * static_cast<size_t>(W);
+                const float v = (static_cast<float>(y) + 0.5f) * inv_h;
+                for (int32_t x = rect.x; x < rect.right(); ++x) {
+                    const float u = (static_cast<float>(x) + 0.5f) * inv_w;
+                    float du = 0.0f;
+                    float dv = 0.0f;
+                    for (const WarpControlPoint& c : pts) {
+                        const float dx = (u - c.dst_x) * aspect;
+                        const float dy = v - c.dst_y;
+                        const float d = std::sqrt(dx * dx + dy * dy);
+                        if (d < c.radius && c.radius > 1e-6f) {
+                            const float rn = d / c.radius;
+                            const float t = 1.0f - rn;
+                            const float w = t * t * t * t * (4.0f * rn + 1.0f) * c.weight;
+                            du += w * (c.src_x - c.dst_x);
+                            dv += w * (c.src_y - c.dst_y);
+                        }
+                    }
+
+                    const float sx = (u + du) * fw - 0.5f;
+                    const float sy = (v + dv) * fh - 0.5f;
+                    const float fx = std::floor(sx);
+                    const float fy = std::floor(sy);
+                    const float tx = sx - fx;
+                    const float ty = sy - fy;
+                    const int32_t ix = static_cast<int32_t>(fx);
+                    const int32_t iy = static_cast<int32_t>(fy);
+
+                    const float tx2 = tx * tx;
+                    const float tx3 = tx2 * tx;
+                    const float wx[4] = {
+                        -0.5f * tx + tx2 - 0.5f * tx3,
+                        1.0f - 2.5f * tx2 + 1.5f * tx3,
+                        0.5f * tx + 2.0f * tx2 - 1.5f * tx3,
+                        -0.5f * tx2 + 0.5f * tx3
+                    };
+
+                    const float ty2 = ty * ty;
+                    const float ty3 = ty2 * ty;
+                    const float wy[4] = {
+                        -0.5f * ty + ty2 - 0.5f * ty3,
+                        1.0f - 2.5f * ty2 + 1.5f * ty3,
+                        0.5f * ty + 2.0f * ty2 - 1.5f * ty3,
+                        -0.5f * ty2 + 0.5f * ty3
+                    };
+
+                    float sr = 0.0f;
+                    float sg = 0.0f;
+                    float sb = 0.0f;
+                    float sa = 0.0f;
+                    for (int32_t ky = 0; ky < 4; ++ky) {
+                        const int32_t sy_k = clampi(iy + ky - 1, 0, H - 1);
+                        const float* s_row = src_ptr + static_cast<size_t>(sy_k) * static_cast<size_t>(W) * 4;
+                        const float w_y = wy[ky];
+                        for (int32_t kx = 0; kx < 4; ++kx) {
+                            const int32_t sx_k = clampi(ix + kx - 1, 0, W - 1);
+                            const float w = wx[kx] * w_y;
+                            const float* p = s_row + static_cast<size_t>(sx_k) * 4;
+                            sr += p[0] * w;
+                            sg += p[1] * w;
+                            sb += p[2] * w;
+                            sa += p[3] * w;
+                        }
+                    }
+
+                    const size_t out_idx = (row_off + static_cast<size_t>(x)) * 4;
+                    out_ptr[out_idx + 0] = clampf(sr, 0.0f, 1.0f);
+                    out_ptr[out_idx + 1] = clampf(sg, 0.0f, 1.0f);
+                    out_ptr[out_idx + 2] = clampf(sb, 0.0f, 1.0f);
+                    out_ptr[out_idx + 3] = clampf(sa, 0.0f, 1.0f);
+                }
+            }
+        });
+
+        out_image.mark_host_modified();
+    }
+
+    void fused_freq_pipeline(const ImageBuffer& in_low,
+                             const ImageBuffer& in_high,
+                             const std::vector<FusedFreqOp>& ops,
+                             const FrequencyMergeParams* merge_params,
+                             ImageBuffer* out_low,
+                             ImageBuffer* out_high,
+                             ImageBuffer* out_image,
+                             int32_t tile_size,
+                             const Rect& roi) override {
+        validate_rgba(in_low, "CpuBackend::fused_freq_pipeline", "in_low");
+        validate_rgba(in_high, "CpuBackend::fused_freq_pipeline", "in_high");
+        validate_same_size(in_low, in_high, "CpuBackend::fused_freq_pipeline");
+
+        const bool do_merge = (merge_params != nullptr);
+        float* out_img_ptr = nullptr;
+        float* out_low_ptr = nullptr;
+        float* out_high_ptr = nullptr;
+
+        if (do_merge) {
+            if (!out_image) {
+                throw std::runtime_error("CpuBackend::fused_freq_pipeline: out_image is null when merge_params != nullptr");
+            }
+            if (!out_image->has_host_memory()) out_image->allocate_host_memory();
+            validate_rgba(*out_image, "CpuBackend::fused_freq_pipeline", "out_image");
+            validate_same_size(in_low, *out_image, "CpuBackend::fused_freq_pipeline");
+            out_img_ptr = out_image->host_data();
+        } else {
+            if (!out_low || !out_high) {
+                throw std::runtime_error("CpuBackend::fused_freq_pipeline: out_low/out_high must be non-null when merge_params == nullptr");
+            }
+            if (!out_low->has_host_memory()) out_low->allocate_host_memory();
+            if (!out_high->has_host_memory()) out_high->allocate_host_memory();
+            validate_rgba(*out_low, "CpuBackend::fused_freq_pipeline", "out_low");
+            validate_rgba(*out_high, "CpuBackend::fused_freq_pipeline", "out_high");
+            validate_same_size(in_low, *out_low, "CpuBackend::fused_freq_pipeline");
+            validate_same_size(in_low, *out_high, "CpuBackend::fused_freq_pipeline");
+            out_low_ptr = out_low->host_data();
+            out_high_ptr = out_high->host_data();
+        }
+
+        const int32_t W = in_low.width();
+        const int32_t H = in_low.height();
+        if (W <= 0 || H <= 0) return;
+
+        const std::vector<Tile> tiles = TileScheduler::partition(W, H, tile_size, 0, roi);
+        if (tiles.empty()) return;
+
+        const float merge_op = do_merge ? clampf(merge_params->opacity, 0.0f, 1.0f) : 0.0f;
+        const float merge_inv_op = 1.0f - merge_op;
+
+        const float* in_low_ptr = in_low.host_data();
+        const float* in_high_ptr = in_high.host_data();
+
+        pool_->parallel_for(tiles.size(), [&](size_t t_idx) {
+            const Rect& rect = tiles[t_idx].output_rect;
+            for (int32_t y = rect.y; y < rect.bottom(); ++y) {
+                const size_t row_off = static_cast<size_t>(y) * static_cast<size_t>(W);
+                for (int32_t x = rect.x; x < rect.right(); ++x) {
+                    const size_t idx = (row_off + static_cast<size_t>(x)) * 4;
+
+                    float lr = in_low_ptr[idx + 0];
+                    float lg = in_low_ptr[idx + 1];
+                    float lb = in_low_ptr[idx + 2];
+                    const float la = in_low_ptr[idx + 3];
+
+                    float hr = in_high_ptr[idx + 0];
+                    float hg = in_high_ptr[idx + 1];
+                    float hb = in_high_ptr[idx + 2];
+                    const float ha = in_high_ptr[idx + 3];
+
+                    for (const FusedFreqOp& op : ops) {
+                        if (op.kind == FusedFreqOp::Kind::TextureEnhance) {
+                            const float halo_k = std::max(0.0f, op.texture.halo_limit) * 8.0f;
+                            apply_texture_enhance_pixel(lr, lg, lb, hr, hg, hb,
+                                                        op.texture.strength,
+                                                        op.texture.micro_contrast,
+                                                        halo_k);
+                        } else if (op.kind == FusedFreqOp::Kind::Hydration) {
+                            apply_hydration_pixel(lr, lg, lb, hr, hg, hb,
+                                                  clampf(op.hydration.strength, 0.0f, 1.0f),
+                                                  clampf(op.hydration.glow, 0.0f, 1.0f),
+                                                  op.hydration.warmth);
+                        }
+                    }
+
+                    if (do_merge) {
+                        const float rr = clampf(lr + hr, 0.0f, 1.0f);
+                        const float rg = clampf(lg + hg, 0.0f, 1.0f);
+                        const float rb = clampf(lb + hb, 0.0f, 1.0f);
+                        out_img_ptr[idx + 0] = clampf(lr * merge_inv_op + rr * merge_op, 0.0f, 1.0f);
+                        out_img_ptr[idx + 1] = clampf(lg * merge_inv_op + rg * merge_op, 0.0f, 1.0f);
+                        out_img_ptr[idx + 2] = clampf(lb * merge_inv_op + rb * merge_op, 0.0f, 1.0f);
+                        out_img_ptr[idx + 3] = la;
+                    } else {
+                        out_low_ptr[idx + 0] = lr;
+                        out_low_ptr[idx + 1] = lg;
+                        out_low_ptr[idx + 2] = lb;
+                        out_low_ptr[idx + 3] = la;
+
+                        out_high_ptr[idx + 0] = hr;
+                        out_high_ptr[idx + 1] = hg;
+                        out_high_ptr[idx + 2] = hb;
+                        out_high_ptr[idx + 3] = ha;
+                    }
+                }
+            }
+        });
+
+        if (do_merge) {
+            out_image->mark_host_modified();
+        } else {
+            out_low->mark_host_modified();
+            out_high->mark_host_modified();
+        }
+    }
+
+    void fused_color_pipeline(const ImageBuffer& src,
+                              const ImageBuffer* mask,
+                              const std::vector<FusedColorOp>& ops,
+                              ImageBuffer& out_image,
+                              int32_t tile_size,
+                              const Rect& roi) override {
+        run_color_op(src, mask, out_image, "CpuBackend::fused_color_pipeline", tile_size, roi,
+                     [&](float& r, float& g, float& b, bool has_mask, float mask_val) {
+                         for (const FusedColorOp& op : ops) {
+                             switch (op.kind) {
+                                 case FusedColorOp::Kind::SkinTone:
+                                     apply_skin_tone_pixel(r, g, b, has_mask, mask_val, op.skin_tone);
+                                     break;
+                                 case FusedColorOp::Kind::Whitening:
+                                     apply_whitening_pixel(r, g, b, has_mask, mask_val, op.whitening);
+                                     break;
+                                 case FusedColorOp::Kind::Rosiness:
+                                     apply_rosiness_pixel(r, g, b, has_mask, mask_val, op.rosiness);
+                                     break;
+                                 case FusedColorOp::Kind::Brightening:
+                                     apply_brightening_pixel(r, g, b, has_mask, mask_val, op.brightening);
+                                     break;
+                             }
+                         }
+                     });
+    }
+
 private:
+    template <typename PixelFn>
+    void run_color_op(const ImageBuffer& src,
+                      const ImageBuffer* mask,
+                      ImageBuffer& out_image,
+                      const char* op_name,
+                      int32_t tile_size,
+                      const Rect& roi,
+                      PixelFn&& fn) {
+        if (!out_image.has_host_memory()) out_image.allocate_host_memory();
+        validate_rgba(src, op_name, "src");
+        validate_rgba(out_image, op_name, "out_image");
+        validate_same_size(src, out_image, op_name);
+        if (mask != nullptr) {
+            validate_rgba(*mask, op_name, "mask");
+            validate_same_size(src, *mask, op_name);
+        }
+
+        const int32_t W = src.width();
+        const int32_t H = src.height();
+        if (W <= 0 || H <= 0) return;
+
+        const std::vector<Tile> tiles = TileScheduler::partition(W, H, tile_size, 0, roi);
+        if (tiles.empty()) return;
+
+        const float* src_ptr = src.host_data();
+        const float* mask_ptr = (mask != nullptr) ? mask->host_data() : nullptr;
+        const bool has_mask = (mask_ptr != nullptr);
+        float* out_ptr = out_image.host_data();
+
+        pool_->parallel_for(tiles.size(), [&](size_t t_idx) {
+            const Rect& rect = tiles[t_idx].output_rect;
+            for (int32_t y = rect.y; y < rect.bottom(); ++y) {
+                const size_t row_off = static_cast<size_t>(y) * static_cast<size_t>(W);
+                for (int32_t x = rect.x; x < rect.right(); ++x) {
+                    const size_t idx = (row_off + static_cast<size_t>(x)) * 4;
+                    float r = src_ptr[idx + 0];
+                    float g = src_ptr[idx + 1];
+                    float b = src_ptr[idx + 2];
+                    const float a = src_ptr[idx + 3];
+                    const float mask_val = has_mask ? mask_ptr[idx + 0] : 0.0f;
+
+                    fn(r, g, b, has_mask, mask_val);
+
+                    out_ptr[idx + 0] = r;
+                    out_ptr[idx + 1] = g;
+                    out_ptr[idx + 2] = b;
+                    out_ptr[idx + 3] = a;
+                }
+            }
+        });
+
+        out_image.mark_host_modified();
+    }
     std::unique_ptr<ThreadPool> pool_;
     std::string device_info_;
 };

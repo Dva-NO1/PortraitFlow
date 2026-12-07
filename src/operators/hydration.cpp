@@ -7,6 +7,14 @@
 
 namespace portraitflow {
 
+namespace detail {
+void blend_with_mask(const NodeExecutionContext& ctx,
+                     const ImageBuffer& unmodified,
+                     ImageBuffer& modified,
+                     const ImageBuffer& mask,
+                     const std::string& node_name);
+}  // namespace detail
+
 HydrationNode::HydrationNode(std::string name,
                              float strength,
                              float glow,
@@ -40,11 +48,18 @@ void HydrationNode::bypass(const NodeExecutionContext& ctx) const {
     }
 }
 
+FusedFreqOp HydrationNode::to_fused_op() const {
+    FusedFreqOp op;
+    op.kind = FusedFreqOp::Kind::Hydration;
+    op.hydration.strength = get_param_float(params_, "strength", 0.45f);
+    op.hydration.glow = get_param_float(params_, "glow", 0.35f);
+    op.hydration.warmth = get_param_float(params_, "warmth", 0.15f);
+    return op;
+}
+
 void HydrationNode::execute(const NodeExecutionContext& ctx) {
-    HydrationParams params;
-    params.strength = get_param_float(params_, "strength", 0.45f);
-    params.glow = get_param_float(params_, "glow", 0.35f);
-    params.warmth = get_param_float(params_, "warmth", 0.15f);
+    const HydrationParams params = to_fused_op().hydration;
+    ConstImagePtr mask = ctx.get_input("mask");
 
     // Shared frequency mode.
     ConstImagePtr in_low = ctx.get_input("low");
@@ -53,9 +68,16 @@ void HydrationNode::execute(const NodeExecutionContext& ctx) {
         if (in_low->width() != in_high->width() || in_low->height() != in_high->height()) {
             throw std::runtime_error("HydrationNode '" + name_ + "': low/high dimensions mismatch");
         }
+        if (in_low->width() <= 0 || in_low->height() <= 0) {
+            return;
+        }
         ImagePtr out_low = ctx.allocate_output(in_low->width(), in_low->height());
         ImagePtr out_high = ctx.allocate_output(in_low->width(), in_low->height());
         ctx.backend.hydration(*in_low, *in_high, *out_low, *out_high, params, ctx.tile_size, ctx.roi);
+        if (mask) {
+            detail::blend_with_mask(ctx, *in_low, *out_low, *mask, "HydrationNode '" + name_ + "'");
+            detail::blend_with_mask(ctx, *in_high, *out_high, *mask, "HydrationNode '" + name_ + "'");
+        }
         ctx.outputs["low"] = std::move(out_low);
         ctx.outputs["high"] = std::move(out_high);
         return;
@@ -69,6 +91,17 @@ void HydrationNode::execute(const NodeExecutionContext& ctx) {
 
     const int32_t W = in_img->width();
     const int32_t H = in_img->height();
+    if (W <= 0 || H <= 0) {
+        return;
+    }
+    if (mask && (mask->width() != W || mask->height() != H)) {
+        throw std::runtime_error("HydrationNode '" + name_ + "': mask dimensions mismatch");
+    }
+    if (params.strength <= 0.0f) {
+        ctx.outputs["image"] = std::move(in_img);
+        return;
+    }
+
     const float scale = ctx.resolution_scale > 0.0f ? ctx.resolution_scale : 1.0f;
     const float split_sigma = std::max(0.0f, get_param_float(params_, "split_sigma", 4.0f)) * scale;
     const int32_t split_r = std::min<int32_t>(48, resolve_gaussian_radius(split_sigma, 0));
@@ -92,6 +125,9 @@ void HydrationNode::execute(const NodeExecutionContext& ctx) {
     FrequencyMergeParams merge_params;
     merge_params.opacity = 1.0f;
     ctx.backend.frequency_merge(*proc_low, *proc_high, *out_img, merge_params, ctx.tile_size, ctx.roi);
+    if (mask) {
+        detail::blend_with_mask(ctx, *in_img, *out_img, *mask, "HydrationNode '" + name_ + "'");
+    }
 
     ctx.outputs["image"] = std::move(out_img);
 }

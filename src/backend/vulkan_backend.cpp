@@ -47,6 +47,10 @@ namespace {
 
 constexpr uint32_t kMaxGaussianRadius = 48;
 constexpr size_t kMaxWeightCount = 2 * kMaxGaussianRadius + 1;
+constexpr size_t kMaxParamEntries = 512;
+constexpr size_t kParamEntryFloats = 8;
+constexpr size_t kParamBufBytes = kMaxParamEntries * kParamEntryFloats * sizeof(float);
+constexpr uint32_t kMaxStageBuffers = 6;
 constexpr uint32_t kDescriptorPoolMaxSets = 4096;
 constexpr uint32_t kDescriptorPoolMaxStorageBuffers = 16384;
 constexpr uint32_t kTimestampQueryPoolSize = 512;
@@ -179,6 +183,56 @@ struct PushFrequencyMerge {
     float opacity;
 };
 static_assert(sizeof(PushFrequencyMerge) == 24, "PushFrequencyMerge size mismatch");
+
+struct PushColorOp {
+    int32_t width;
+    int32_t roi_x;
+    int32_t roi_y;
+    int32_t roi_w;
+    int32_t roi_h;
+    int32_t kind;
+    int32_t has_mask;
+    float p0;
+    float p1;
+    float p2;
+    float p3;
+    float p4;
+};
+static_assert(sizeof(PushColorOp) == 48, "PushColorOp size mismatch");
+
+struct PushWarpBicubic {
+    int32_t width;
+    int32_t height;
+    int32_t roi_x;
+    int32_t roi_y;
+    int32_t roi_w;
+    int32_t roi_h;
+    int32_t num_pts;
+};
+static_assert(sizeof(PushWarpBicubic) == 28, "PushWarpBicubic size mismatch");
+
+struct PushFusedFreq {
+    int32_t width;
+    int32_t roi_x;
+    int32_t roi_y;
+    int32_t roi_w;
+    int32_t roi_h;
+    int32_t num_ops;
+    int32_t do_merge;
+    float merge_opacity;
+};
+static_assert(sizeof(PushFusedFreq) == 32, "PushFusedFreq size mismatch");
+
+struct PushFusedColor {
+    int32_t width;
+    int32_t roi_x;
+    int32_t roi_y;
+    int32_t roi_w;
+    int32_t roi_h;
+    int32_t num_ops;
+    int32_t has_mask;
+};
+static_assert(sizeof(PushFusedColor) == 28, "PushFusedColor size mismatch");
 
 // Holds Vulkan loader, instance, physical device, and logical device so live
 // DeviceBufferHandles can safely free VkBuffer/VkDeviceMemory even if an ImageBuffer
@@ -805,6 +859,301 @@ public:
         out_image.mark_device_modified();
     }
 
+    void skin_tone(const ImageBuffer& src,
+                   const ImageBuffer* mask,
+                   ImageBuffer& out_image,
+                   const SkinToneParams& params,
+                   int32_t tile_size,
+                   const Rect& roi) override {
+        execute_color_op("skin_tone", src, mask, out_image, 0,
+                         params.hue_shift, params.warmth, params.saturation,
+                         params.evenness, params.skin_protect, tile_size, roi);
+    }
+
+    void whitening(const ImageBuffer& src,
+                   const ImageBuffer* mask,
+                   ImageBuffer& out_image,
+                   const WhiteningParams& params,
+                   int32_t tile_size,
+                   const Rect& roi) override {
+        execute_color_op("whitening", src, mask, out_image, 1,
+                         params.strength, params.deyellow, params.skin_protect,
+                         0.0f, 0.0f, tile_size, roi);
+    }
+
+    void rosiness(const ImageBuffer& src,
+                  const ImageBuffer* mask,
+                  ImageBuffer& out_image,
+                  const RosinessParams& params,
+                  int32_t tile_size,
+                  const Rect& roi) override {
+        execute_color_op("rosiness", src, mask, out_image, 2,
+                         params.strength, params.cheek_focus, params.skin_protect,
+                         0.0f, 0.0f, tile_size, roi);
+    }
+
+    void brightening(const ImageBuffer& src,
+                     const ImageBuffer* mask,
+                     ImageBuffer& out_image,
+                     const BrighteningParams& params,
+                     int32_t tile_size,
+                     const Rect& roi) override {
+        execute_color_op("brightening", src, mask, out_image, 3,
+                         params.strength, params.shadow_lift, params.highlight_protect,
+                         params.skin_protect, 0.0f, tile_size, roi);
+    }
+
+    void warp_bicubic(const ImageBuffer& src,
+                      ImageBuffer& out_image,
+                      const WarpParams& params,
+                      int32_t tile_size,
+                      const Rect& roi) override {
+        require_available("warp_bicubic");
+        validate_dimensions(src, out_image, "VulkanBackend::warp_bicubic");
+
+        const int32_t W = src.width();
+        const int32_t H = src.height();
+        if (W <= 0 || H <= 0) return;
+
+        const std::vector<Tile> tiles = TileScheduler::partition(W, H, tile_size, 0, roi);
+        if (tiles.empty()) return;
+
+        const int32_t num_pts = static_cast<int32_t>(params.control_points.size());
+        std::vector<float> ctrl_data;
+        if (num_pts > 0) {
+            ctrl_data.resize(static_cast<size_t>(num_pts) * kParamEntryFloats, 0.0f);
+            for (int32_t i = 0; i < num_pts; ++i) {
+                const WarpControlPoint& cp = params.control_points[static_cast<size_t>(i)];
+                const size_t base = static_cast<size_t>(i) * kParamEntryFloats;
+                ctrl_data[base + 0] = cp.src_x;
+                ctrl_data[base + 1] = cp.src_y;
+                ctrl_data[base + 2] = cp.dst_x;
+                ctrl_data[base + 3] = cp.dst_y;
+                ctrl_data[base + 4] = cp.radius;
+                ctrl_data[base + 5] = cp.weight;
+            }
+        }
+
+        std::lock_guard<std::mutex> lock(exec_mutex_);
+        auto src_h = ensure_device_locked(src);
+        auto out_h = ensure_device_output_locked(out_image);
+        ParamBinding param_binding = upload_param_data_locked(
+            ctrl_data.empty() ? nullptr : ctrl_data.data(),
+            ctrl_data.size() * sizeof(float));
+
+        const VkDescriptorBufferInfo bufs[3] = {
+            make_buf_info(src_h->buffer()),
+            make_buf_info(out_h->buffer()),
+            make_buf_info(param_binding.buffer)
+        };
+        begin_stage_locked(pipe_warp_bicubic_, bufs, 3);
+        for (const Tile& tile : tiles) {
+            const Rect& rect = tile.output_rect;
+            const PushWarpBicubic pc{W, H, rect.x, rect.y, rect.width, rect.height, num_pts};
+            dispatch_tile_locked(pipe_warp_bicubic_, &pc, sizeof(pc), rect.width, rect.height);
+        }
+        if (param_binding.oversized_handle && batch_active_) {
+            flush_and_wait_locked();
+        }
+
+        out_image.mark_device_modified();
+    }
+
+    void fused_freq_pipeline(const ImageBuffer& in_low,
+                             const ImageBuffer& in_high,
+                             const std::vector<FusedFreqOp>& ops,
+                             const FrequencyMergeParams* merge_params,
+                             ImageBuffer* out_low,
+                             ImageBuffer* out_high,
+                             ImageBuffer* out_image,
+                             int32_t tile_size,
+                             const Rect& roi) override {
+        require_available("fused_freq_pipeline");
+        validate_dimensions(in_low, in_high, "VulkanBackend::fused_freq_pipeline");
+
+        const bool do_merge = (merge_params != nullptr);
+        if (do_merge) {
+            if (!out_image) {
+                throw std::runtime_error(
+                    "VulkanBackend::fused_freq_pipeline: out_image is null when merge_params is set");
+            }
+            validate_dimensions(in_low, *out_image, "VulkanBackend::fused_freq_pipeline");
+        } else {
+            if (!out_low || !out_high) {
+                throw std::runtime_error(
+                    "VulkanBackend::fused_freq_pipeline: out_low/out_high is null when merge_params is null");
+            }
+            validate_dimensions(in_low, *out_low, "VulkanBackend::fused_freq_pipeline");
+            validate_dimensions(in_low, *out_high, "VulkanBackend::fused_freq_pipeline");
+        }
+
+        const int32_t W = in_low.width();
+        const int32_t H = in_low.height();
+        if (W <= 0 || H <= 0) return;
+
+        const std::vector<Tile> tiles = TileScheduler::partition(W, H, tile_size, 0, roi);
+        if (tiles.empty()) return;
+
+        const int32_t num_ops = static_cast<int32_t>(ops.size());
+        std::vector<float> op_data;
+        if (num_ops > 0) {
+            op_data.resize(static_cast<size_t>(num_ops) * kParamEntryFloats, 0.0f);
+            for (int32_t i = 0; i < num_ops; ++i) {
+                const FusedFreqOp& op = ops[static_cast<size_t>(i)];
+                const size_t base = static_cast<size_t>(i) * kParamEntryFloats;
+                op_data[base + 0] = static_cast<float>(static_cast<int32_t>(op.kind));
+                if (op.kind == FusedFreqOp::Kind::TextureEnhance) {
+                    op_data[base + 1] = op.texture.strength;
+                    op_data[base + 2] = op.texture.micro_contrast;
+                    op_data[base + 3] = std::max(0.0f, op.texture.halo_limit) * 8.0f;
+                } else {
+                    op_data[base + 1] = clampf(op.hydration.strength, 0.0f, 1.0f);
+                    op_data[base + 2] = clampf(op.hydration.glow, 0.0f, 1.0f);
+                    op_data[base + 3] = op.hydration.warmth;
+                }
+            }
+        }
+
+        const float merge_opacity = do_merge ? clampf(merge_params->opacity, 0.0f, 1.0f) : 0.0f;
+
+        std::lock_guard<std::mutex> lock(exec_mutex_);
+        auto in_low_h = ensure_device_locked(in_low);
+        auto in_high_h = ensure_device_locked(in_high);
+
+        std::shared_ptr<VulkanBufferHandle> out_low_h;
+        std::shared_ptr<VulkanBufferHandle> out_high_h;
+        std::shared_ptr<VulkanBufferHandle> out_img_h;
+        if (do_merge) {
+            out_img_h = ensure_device_output_locked(*out_image);
+        } else {
+            out_low_h = ensure_device_output_locked(*out_low);
+            out_high_h = ensure_device_output_locked(*out_high);
+        }
+
+        ParamBinding param_binding = upload_param_data_locked(
+            op_data.empty() ? nullptr : op_data.data(),
+            op_data.size() * sizeof(float));
+
+        const VkBuffer low_buf = out_low_h ? out_low_h->buffer() : out_img_h->buffer();
+        const VkBuffer high_buf = out_high_h ? out_high_h->buffer() : out_img_h->buffer();
+        const VkBuffer img_buf = out_img_h ? out_img_h->buffer() : out_low_h->buffer();
+
+        const VkDescriptorBufferInfo bufs[6] = {
+            make_buf_info(in_low_h->buffer()),
+            make_buf_info(in_high_h->buffer()),
+            make_buf_info(low_buf),
+            make_buf_info(high_buf),
+            make_buf_info(img_buf),
+            make_buf_info(param_binding.buffer)
+        };
+        begin_stage_locked(pipe_fused_freq_, bufs, 6);
+        for (const Tile& tile : tiles) {
+            const Rect& rect = tile.output_rect;
+            const PushFusedFreq pc{
+                W, rect.x, rect.y, rect.width, rect.height,
+                num_ops, do_merge ? 1 : 0, merge_opacity
+            };
+            dispatch_tile_locked(pipe_fused_freq_, &pc, sizeof(pc), rect.width, rect.height);
+        }
+        if (param_binding.oversized_handle && batch_active_) {
+            flush_and_wait_locked();
+        }
+
+        if (do_merge) {
+            out_image->mark_device_modified();
+        } else {
+            out_low->mark_device_modified();
+            out_high->mark_device_modified();
+        }
+    }
+
+    void fused_color_pipeline(const ImageBuffer& src,
+                              const ImageBuffer* mask,
+                              const std::vector<FusedColorOp>& ops,
+                              ImageBuffer& out_image,
+                              int32_t tile_size,
+                              const Rect& roi) override {
+        require_available("fused_color_pipeline");
+        validate_dimensions(src, out_image, "VulkanBackend::fused_color_pipeline");
+        if (mask != nullptr) {
+            validate_dimensions(src, *mask, "VulkanBackend::fused_color_pipeline");
+        }
+
+        const int32_t W = src.width();
+        const int32_t H = src.height();
+        if (W <= 0 || H <= 0) return;
+
+        const std::vector<Tile> tiles = TileScheduler::partition(W, H, tile_size, 0, roi);
+        if (tiles.empty()) return;
+
+        const int32_t num_ops = static_cast<int32_t>(ops.size());
+        std::vector<float> op_data;
+        if (num_ops > 0) {
+            op_data.resize(static_cast<size_t>(num_ops) * kParamEntryFloats, 0.0f);
+            for (int32_t i = 0; i < num_ops; ++i) {
+                const FusedColorOp& op = ops[static_cast<size_t>(i)];
+                const size_t base = static_cast<size_t>(i) * kParamEntryFloats;
+                op_data[base + 0] = static_cast<float>(static_cast<int32_t>(op.kind));
+                switch (op.kind) {
+                    case FusedColorOp::Kind::SkinTone:
+                        op_data[base + 1] = op.skin_tone.hue_shift;
+                        op_data[base + 2] = op.skin_tone.warmth;
+                        op_data[base + 3] = op.skin_tone.saturation;
+                        op_data[base + 4] = op.skin_tone.evenness;
+                        op_data[base + 5] = op.skin_tone.skin_protect;
+                        break;
+                    case FusedColorOp::Kind::Whitening:
+                        op_data[base + 1] = op.whitening.strength;
+                        op_data[base + 2] = op.whitening.deyellow;
+                        op_data[base + 3] = op.whitening.skin_protect;
+                        break;
+                    case FusedColorOp::Kind::Rosiness:
+                        op_data[base + 1] = op.rosiness.strength;
+                        op_data[base + 2] = op.rosiness.cheek_focus;
+                        op_data[base + 3] = op.rosiness.skin_protect;
+                        break;
+                    case FusedColorOp::Kind::Brightening:
+                        op_data[base + 1] = op.brightening.strength;
+                        op_data[base + 2] = op.brightening.shadow_lift;
+                        op_data[base + 3] = op.brightening.highlight_protect;
+                        op_data[base + 4] = op.brightening.skin_protect;
+                        break;
+                }
+            }
+        }
+
+        std::lock_guard<std::mutex> lock(exec_mutex_);
+        auto src_h = ensure_device_locked(src);
+        std::shared_ptr<VulkanBufferHandle> mask_h;
+        if (mask != nullptr) {
+            mask_h = ensure_device_locked(*mask);
+        }
+        auto out_h = ensure_device_output_locked(out_image);
+
+        ParamBinding param_binding = upload_param_data_locked(
+            op_data.empty() ? nullptr : op_data.data(),
+            op_data.size() * sizeof(float));
+
+        const int32_t has_mask = mask_h ? 1 : 0;
+        const VkDescriptorBufferInfo bufs[4] = {
+            make_buf_info(src_h->buffer()),
+            make_buf_info(mask_h ? mask_h->buffer() : src_h->buffer()),
+            make_buf_info(out_h->buffer()),
+            make_buf_info(param_binding.buffer)
+        };
+        begin_stage_locked(pipe_fused_color_, bufs, 4);
+        for (const Tile& tile : tiles) {
+            const Rect& rect = tile.output_rect;
+            const PushFusedColor pc{W, rect.x, rect.y, rect.width, rect.height, num_ops, has_mask};
+            dispatch_tile_locked(pipe_fused_color_, &pc, sizeof(pc), rect.width, rect.height);
+        }
+        if (param_binding.oversized_handle && batch_active_) {
+            flush_and_wait_locked();
+        }
+
+        out_image.mark_device_modified();
+    }
+
 private:
     static VkDescriptorBufferInfo make_buf_info(VkBuffer buffer) {
         VkDescriptorBufferInfo info{};
@@ -1146,7 +1495,7 @@ private:
         }
         timing_.has_gpu_kernel_timing = timestamp_enabled_;
 
-        // Create all 7 compute pipelines
+        // Create all 11 compute pipelines
         std::string pipe_err;
         if (!create_pipeline_entry(vk_spv::kSpvCopyZeroHigh, vk_spv::kSpvCopyZeroHighWords,
                                    3, sizeof(PushCopyZeroHigh), pipe_copy_zero_high_, &pipe_err) ||
@@ -1161,13 +1510,24 @@ private:
             !create_pipeline_entry(vk_spv::kSpvHydration, vk_spv::kSpvHydrationWords,
                                    4, sizeof(PushHydration), pipe_hydration_, &pipe_err) ||
             !create_pipeline_entry(vk_spv::kSpvFrequencyMerge, vk_spv::kSpvFrequencyMergeWords,
-                                   3, sizeof(PushFrequencyMerge), pipe_frequency_merge_, &pipe_err)) {
+                                   3, sizeof(PushFrequencyMerge), pipe_frequency_merge_, &pipe_err) ||
+            !create_pipeline_entry(vk_spv::kSpvColorOp, vk_spv::kSpvColorOpWords,
+                                   3, sizeof(PushColorOp), pipe_color_op_, &pipe_err) ||
+            !create_pipeline_entry(vk_spv::kSpvWarpBicubic, vk_spv::kSpvWarpBicubicWords,
+                                   3, sizeof(PushWarpBicubic), pipe_warp_bicubic_, &pipe_err) ||
+            !create_pipeline_entry(vk_spv::kSpvFusedFreq, vk_spv::kSpvFusedFreqWords,
+                                   6, sizeof(PushFusedFreq), pipe_fused_freq_, &pipe_err) ||
+            !create_pipeline_entry(vk_spv::kSpvFusedColor, vk_spv::kSpvFusedColorWords,
+                                   4, sizeof(PushFusedColor), pipe_fused_color_, &pipe_err)) {
             fail_init(pipe_err);
             return;
         }
 
-        // Device-local Gaussian weights buffer
-        if (!create_weight_buffer(&pipe_err)) {
+        // Device-local Gaussian weights & parameter buffers
+        if (!create_device_storage_buffer(static_cast<VkDeviceSize>(kMaxWeightCount * sizeof(float)),
+                                          "weights", weight_buf_, weight_mem_, &pipe_err) ||
+            !create_device_storage_buffer(static_cast<VkDeviceSize>(kParamBufBytes),
+                                          "params", param_buf_, param_mem_, &pipe_err)) {
             fail_init(pipe_err);
             return;
         }
@@ -1279,27 +1639,35 @@ private:
         entry = {};
     }
 
-    bool create_weight_buffer(std::string* err_out) {
+    bool create_device_storage_buffer(VkDeviceSize size,
+                                      const char* label,
+                                      VkBuffer& out_buf,
+                                      VkDeviceMemory& out_mem,
+                                      std::string* err_out) {
         VkBufferCreateInfo buf_ci{};
         buf_ci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-        buf_ci.size = static_cast<VkDeviceSize>(kMaxWeightCount * sizeof(float));
+        buf_ci.size = size;
         buf_ci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
         buf_ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 
-        VkResult res = ctx_->loader.vkCreateBuffer(ctx_->device, &buf_ci, nullptr, &weight_buf_);
+        VkResult res = ctx_->loader.vkCreateBuffer(ctx_->device, &buf_ci, nullptr, &out_buf);
         if (res != VK_SUCCESS) {
-            if (err_out) *err_out = std::string("vkCreateBuffer(weights) failed: ") + vk::vk_result_name(res);
+            if (err_out) {
+                *err_out = std::string("vkCreateBuffer(") + label + ") failed: " + vk::vk_result_name(res);
+            }
             return false;
         }
 
         VkMemoryRequirements mem_req{};
-        ctx_->loader.vkGetBufferMemoryRequirements(ctx_->device, weight_buf_, &mem_req);
+        ctx_->loader.vkGetBufferMemoryRequirements(ctx_->device, out_buf, &mem_req);
         const uint32_t mem_type = ctx_->find_memory_type(
             mem_req.memoryTypeBits,
             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
         if (mem_type == UINT32_MAX) {
-            if (err_out) *err_out = "No DEVICE_LOCAL memory type for Vulkan weights buffer";
+            if (err_out) {
+                *err_out = std::string("No DEVICE_LOCAL memory type for Vulkan ") + label + " buffer";
+            }
             return false;
         }
 
@@ -1307,18 +1675,33 @@ private:
         alloc_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
         alloc_info.allocationSize = mem_req.size;
         alloc_info.memoryTypeIndex = mem_type;
-        res = ctx_->loader.vkAllocateMemory(ctx_->device, &alloc_info, nullptr, &weight_mem_);
+        res = ctx_->loader.vkAllocateMemory(ctx_->device, &alloc_info, nullptr, &out_mem);
         if (res != VK_SUCCESS) {
-            if (err_out) *err_out = std::string("vkAllocateMemory(weights) failed: ") + vk::vk_result_name(res);
+            if (err_out) {
+                *err_out = std::string("vkAllocateMemory(") + label + ") failed: " + vk::vk_result_name(res);
+            }
             return false;
         }
 
-        res = ctx_->loader.vkBindBufferMemory(ctx_->device, weight_buf_, weight_mem_, 0);
+        res = ctx_->loader.vkBindBufferMemory(ctx_->device, out_buf, out_mem, 0);
         if (res != VK_SUCCESS) {
-            if (err_out) *err_out = std::string("vkBindBufferMemory(weights) failed: ") + vk::vk_result_name(res);
+            if (err_out) {
+                *err_out = std::string("vkBindBufferMemory(") + label + ") failed: " + vk::vk_result_name(res);
+            }
             return false;
         }
         return true;
+    }
+
+    void destroy_device_buffer(VkBuffer& buf, VkDeviceMemory& mem) {
+        if (buf != VK_NULL_HANDLE && ctx_->loader.vkDestroyBuffer) {
+            ctx_->loader.vkDestroyBuffer(ctx_->device, buf, nullptr);
+            buf = VK_NULL_HANDLE;
+        }
+        if (mem != VK_NULL_HANDLE && ctx_->loader.vkFreeMemory) {
+            ctx_->loader.vkFreeMemory(ctx_->device, mem, nullptr);
+            mem = VK_NULL_HANDLE;
+        }
     }
 
     void release_staging_buffer_locked() {
@@ -1429,14 +1812,8 @@ private:
                 ctx_->loader.vkDeviceWaitIdle(ctx_->device);
             }
             release_staging_buffer_locked();
-            if (weight_buf_ != VK_NULL_HANDLE && ctx_->loader.vkDestroyBuffer) {
-                ctx_->loader.vkDestroyBuffer(ctx_->device, weight_buf_, nullptr);
-                weight_buf_ = VK_NULL_HANDLE;
-            }
-            if (weight_mem_ != VK_NULL_HANDLE && ctx_->loader.vkFreeMemory) {
-                ctx_->loader.vkFreeMemory(ctx_->device, weight_mem_, nullptr);
-                weight_mem_ = VK_NULL_HANDLE;
-            }
+            destroy_device_buffer(weight_buf_, weight_mem_);
+            destroy_device_buffer(param_buf_, param_mem_);
             destroy_pipeline_entry(pipe_copy_zero_high_);
             destroy_pipeline_entry(pipe_blur_h_);
             destroy_pipeline_entry(pipe_blur_v_split_);
@@ -1444,6 +1821,10 @@ private:
             destroy_pipeline_entry(pipe_texture_enhance_);
             destroy_pipeline_entry(pipe_hydration_);
             destroy_pipeline_entry(pipe_frequency_merge_);
+            destroy_pipeline_entry(pipe_color_op_);
+            destroy_pipeline_entry(pipe_warp_bicubic_);
+            destroy_pipeline_entry(pipe_fused_freq_);
+            destroy_pipeline_entry(pipe_fused_color_);
             if (query_pool_ != VK_NULL_HANDLE && ctx_->loader.vkDestroyQueryPool) {
                 ctx_->loader.vkDestroyQueryPool(ctx_->device, query_pool_, nullptr);
                 query_pool_ = VK_NULL_HANDLE;
@@ -1552,24 +1933,7 @@ private:
                 flush_and_wait_locked();
             }
             const auto t0 = std::chrono::steady_clock::now();
-            ensure_staging_capacity_locked(bytes);
-            std::memcpy(staging_mapped_, buffer.host_data(), bytes);
-            if (!staging_is_coherent_ && ctx_->loader.vkFlushMappedMemoryRanges) {
-                VkMappedMemoryRange range{};
-                range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
-                range.memory = staging_memory_;
-                range.offset = 0;
-                range.size = VK_WHOLE_SIZE;
-                ctx_->loader.vkFlushMappedMemoryRanges(ctx_->device, 1, &range);
-            }
-            const VkBuffer dst_buf = handle->buffer();
-            submit_transfer_and_wait_locked([&](VkCommandBuffer cmd) {
-                VkBufferCopy region{};
-                region.srcOffset = 0;
-                region.dstOffset = 0;
-                region.size = static_cast<VkDeviceSize>(bytes);
-                ctx_->loader.vkCmdCopyBuffer(cmd, staging_buffer_, dst_buf, 1, &region);
-            });
+            upload_to_device_buffer_locked(handle->buffer(), buffer.host_data(), bytes);
             const auto t1 = std::chrono::steady_clock::now();
             timing_.h2d_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
             ++transfers_.h2d_transfers;
@@ -1826,18 +2190,32 @@ private:
         reset_batch_flags();
     }
 
-    void upload_weights_if_needed_locked(float sigma, int32_t radius) {
-        const float safe_sigma = std::max(0.1f, sigma);
-        if (cached_weight_radius_ == radius &&
-            std::fabs(cached_weight_sigma_ - safe_sigma) <= 1e-6f) {
-            return;
+    void upload_to_device_buffer_locked(VkBuffer dst_buf, const void* src_data, size_t bytes) {
+        if (bytes == 0 || src_data == nullptr) return;
+        ensure_staging_capacity_locked(bytes);
+        std::memcpy(staging_mapped_, src_data, bytes);
+        if (!staging_is_coherent_ && ctx_->loader.vkFlushMappedMemoryRanges) {
+            VkMappedMemoryRange range{};
+            range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+            range.memory = staging_memory_;
+            range.offset = 0;
+            range.size = VK_WHOLE_SIZE;
+            ctx_->loader.vkFlushMappedMemoryRanges(ctx_->device, 1, &range);
         }
-        const std::vector<float> weights = build_gaussian_weights(safe_sigma, radius);
-        const VkDeviceSize bytes = static_cast<VkDeviceSize>(weights.size() * sizeof(float));
+        submit_transfer_and_wait_locked([&](VkCommandBuffer cmd) {
+            VkBufferCopy region{};
+            region.srcOffset = 0;
+            region.dstOffset = 0;
+            region.size = static_cast<VkDeviceSize>(bytes);
+            ctx_->loader.vkCmdCopyBuffer(cmd, staging_buffer_, dst_buf, 1, &region);
+        });
+    }
 
+    void cmd_update_device_buffer_locked(VkBuffer dst_buf, VkDeviceSize bytes, const void* data) {
+        if (bytes == 0 || data == nullptr) return;
         begin_batch_if_needed_locked();
         if (has_dispatched_in_batch_) {
-            // Execution barrier for WAR before updating weight_buf_ inline in the command stream.
+            // Execution barrier for WAR before updating device buffer inline in the command stream.
             ctx_->loader.vkCmdPipelineBarrier(
                 compute_cmd_,
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
@@ -1845,7 +2223,7 @@ private:
                 0, 0, nullptr, 0, nullptr, 0, nullptr);
         }
 
-        ctx_->loader.vkCmdUpdateBuffer(compute_cmd_, weight_buf_, 0, bytes, weights.data());
+        ctx_->loader.vkCmdUpdateBuffer(compute_cmd_, dst_buf, 0, bytes, data);
 
         VkMemoryBarrier post_barrier{};
         post_barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
@@ -1856,6 +2234,94 @@ private:
             VK_PIPELINE_STAGE_TRANSFER_BIT,
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
             0, 1, &post_barrier, 0, nullptr, 0, nullptr);
+    }
+
+    struct ParamBinding {
+        VkBuffer buffer = VK_NULL_HANDLE;
+        std::shared_ptr<VulkanBufferHandle> oversized_handle;
+    };
+
+    ParamBinding upload_param_data_locked(const void* data, size_t bytes) {
+        ParamBinding binding;
+        binding.buffer = param_buf_;
+        if (bytes == 0 || data == nullptr) {
+            return binding;
+        }
+        if (bytes <= kParamBufBytes) {
+            cmd_update_device_buffer_locked(param_buf_, static_cast<VkDeviceSize>(bytes), data);
+            return binding;
+        }
+        if (batch_active_) {
+            flush_and_wait_locked();
+        }
+        binding.oversized_handle = acquire_device_handle(bytes);
+        upload_to_device_buffer_locked(binding.oversized_handle->buffer(), data, bytes);
+        binding.buffer = binding.oversized_handle->buffer();
+        return binding;
+    }
+
+    void execute_color_op(const char* op_name,
+                          const ImageBuffer& src,
+                          const ImageBuffer* mask,
+                          ImageBuffer& out_image,
+                          int32_t kind,
+                          float p0,
+                          float p1,
+                          float p2,
+                          float p3,
+                          float p4,
+                          int32_t tile_size,
+                          const Rect& roi) {
+        require_available(op_name);
+        const std::string full_name = std::string("VulkanBackend::") + op_name;
+        validate_dimensions(src, out_image, full_name.c_str());
+        if (mask != nullptr) {
+            validate_dimensions(src, *mask, full_name.c_str());
+        }
+
+        const int32_t W = src.width();
+        const int32_t H = src.height();
+        if (W <= 0 || H <= 0) return;
+
+        const std::vector<Tile> tiles = TileScheduler::partition(W, H, tile_size, 0, roi);
+        if (tiles.empty()) return;
+
+        std::lock_guard<std::mutex> lock(exec_mutex_);
+        auto src_h = ensure_device_locked(src);
+        std::shared_ptr<VulkanBufferHandle> mask_h;
+        if (mask != nullptr) {
+            mask_h = ensure_device_locked(*mask);
+        }
+        auto out_h = ensure_device_output_locked(out_image);
+
+        const int32_t has_mask = mask_h ? 1 : 0;
+        const VkDescriptorBufferInfo bufs[3] = {
+            make_buf_info(src_h->buffer()),
+            make_buf_info(mask_h ? mask_h->buffer() : src_h->buffer()),
+            make_buf_info(out_h->buffer())
+        };
+        begin_stage_locked(pipe_color_op_, bufs, 3);
+        for (const Tile& tile : tiles) {
+            const Rect& rect = tile.output_rect;
+            const PushColorOp pc{
+                W, rect.x, rect.y, rect.width, rect.height,
+                kind, has_mask, p0, p1, p2, p3, p4
+            };
+            dispatch_tile_locked(pipe_color_op_, &pc, sizeof(pc), rect.width, rect.height);
+        }
+
+        out_image.mark_device_modified();
+    }
+
+    void upload_weights_if_needed_locked(float sigma, int32_t radius) {
+        const float safe_sigma = std::max(0.1f, sigma);
+        if (cached_weight_radius_ == radius &&
+            std::fabs(cached_weight_sigma_ - safe_sigma) <= 1e-6f) {
+            return;
+        }
+        const std::vector<float> weights = build_gaussian_weights(safe_sigma, radius);
+        const VkDeviceSize bytes = static_cast<VkDeviceSize>(weights.size() * sizeof(float));
+        cmd_update_device_buffer_locked(weight_buf_, bytes, weights.data());
 
         cached_weight_radius_ = radius;
         cached_weight_sigma_ = safe_sigma;
@@ -1864,8 +2330,8 @@ private:
     void begin_stage_locked(const ComputePipelineEntry& pipe,
                             const VkDescriptorBufferInfo* buffers,
                             uint32_t num_buffers) {
-        if (num_buffers > 5) {
-            throw std::logic_error("VulkanBackend::begin_stage_locked: num_buffers exceeds 5");
+        if (num_buffers > kMaxStageBuffers) {
+            throw std::logic_error("VulkanBackend::begin_stage_locked: num_buffers exceeds 6");
         }
 
         begin_batch_if_needed_locked();
@@ -1893,7 +2359,7 @@ private:
         ++sets_used_in_batch_;
         buffers_used_in_batch_ += num_buffers;
 
-        VkWriteDescriptorSet writes[5]{};
+        VkWriteDescriptorSet writes[kMaxStageBuffers]{};
         for (uint32_t i = 0; i < num_buffers; ++i) {
             writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             writes[i].dstSet = dset;
@@ -1966,9 +2432,15 @@ private:
     ComputePipelineEntry pipe_texture_enhance_;
     ComputePipelineEntry pipe_hydration_;
     ComputePipelineEntry pipe_frequency_merge_;
+    ComputePipelineEntry pipe_color_op_;
+    ComputePipelineEntry pipe_warp_bicubic_;
+    ComputePipelineEntry pipe_fused_freq_;
+    ComputePipelineEntry pipe_fused_color_;
 
     VkBuffer weight_buf_ = VK_NULL_HANDLE;
     VkDeviceMemory weight_mem_ = VK_NULL_HANDLE;
+    VkBuffer param_buf_ = VK_NULL_HANDLE;
+    VkDeviceMemory param_mem_ = VK_NULL_HANDLE;
     int32_t cached_weight_radius_ = -1;
     float cached_weight_sigma_ = -1.0f;
 
@@ -2033,6 +2505,37 @@ public:
     }
     void frequency_merge(const ImageBuffer&, const ImageBuffer&, ImageBuffer&,
                          const FrequencyMergeParams&, int32_t, const Rect&) override {
+        throw std::runtime_error(unavailability_reason());
+    }
+    void skin_tone(const ImageBuffer&, const ImageBuffer*, ImageBuffer&,
+                   const SkinToneParams&, int32_t, const Rect&) override {
+        throw std::runtime_error(unavailability_reason());
+    }
+    void whitening(const ImageBuffer&, const ImageBuffer*, ImageBuffer&,
+                   const WhiteningParams&, int32_t, const Rect&) override {
+        throw std::runtime_error(unavailability_reason());
+    }
+    void rosiness(const ImageBuffer&, const ImageBuffer*, ImageBuffer&,
+                  const RosinessParams&, int32_t, const Rect&) override {
+        throw std::runtime_error(unavailability_reason());
+    }
+    void brightening(const ImageBuffer&, const ImageBuffer*, ImageBuffer&,
+                     const BrighteningParams&, int32_t, const Rect&) override {
+        throw std::runtime_error(unavailability_reason());
+    }
+    void warp_bicubic(const ImageBuffer&, ImageBuffer&,
+                      const WarpParams&, int32_t, const Rect&) override {
+        throw std::runtime_error(unavailability_reason());
+    }
+    void fused_freq_pipeline(const ImageBuffer&, const ImageBuffer&,
+                             const std::vector<FusedFreqOp>&, const FrequencyMergeParams*,
+                             ImageBuffer*, ImageBuffer*, ImageBuffer*,
+                             int32_t, const Rect&) override {
+        throw std::runtime_error(unavailability_reason());
+    }
+    void fused_color_pipeline(const ImageBuffer&, const ImageBuffer*,
+                              const std::vector<FusedColorOp>&, ImageBuffer&,
+                              int32_t, const Rect&) override {
         throw std::runtime_error(unavailability_reason());
     }
 };

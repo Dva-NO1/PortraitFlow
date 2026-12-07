@@ -56,8 +56,19 @@ public:
         return 0;
     }
 
+    // Image-dimension-aware halo radius (used by geometry warps with normalized displacements).
+    virtual int32_t halo_radius_for_size(int32_t width, int32_t height, float resolution_scale) const {
+        (void)width;
+        (void)height;
+        return halo_radius(resolution_scale);
+    }
+
     // Marks merge/composite nodes so P0 segmented profiling tracks composite latency separately.
     virtual bool is_composite_node() const { return false; }
+
+    // Operator fusion classification helpers (used when ExecuteOptions::enable_fusion == true).
+    virtual bool is_fusible_freq_op() const { return false; }
+    virtual bool is_fusible_color_op() const { return false; }
 
     virtual void execute(const NodeExecutionContext& ctx) = 0;
 
@@ -104,6 +115,7 @@ struct ExecuteOptions {
     float resolution_scale = 1.0f; // 1.0 for full resolution, <1.0 for preview tier
     bool ensure_host_output = true;
     bool force_full_recompute = false;
+    bool enable_fusion = false;    // True fuses contiguous pixel-wise ops into 1 pass
 };
 
 class ComputeGraph {

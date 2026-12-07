@@ -88,6 +88,8 @@ EffectSpec make_single_spec(EffectKind kind) {
             spec.params["glow"] = 0.40f;
             spec.params["warmth"] = 0.15f;
             break;
+        default:
+            break;
     }
     return spec;
 }

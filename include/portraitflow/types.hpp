@@ -29,6 +29,61 @@ enum class PixelFormat {
     RGBA32F = 0
 };
 
+enum class ColorSpace {
+    LinearSRGB = 0,
+    SRGB = 1,
+    DisplayP3 = 2
+};
+
+inline const char* color_space_name(ColorSpace cs) {
+    switch (cs) {
+        case ColorSpace::LinearSRGB: return "LinearSRGB";
+        case ColorSpace::SRGB: return "sRGB";
+        case ColorSpace::DisplayP3: return "DisplayP3";
+    }
+    return "Unknown";
+}
+
+struct LandmarkPoint {
+    float x = 0.0f;  // Normalized [0, 1] image width coordinate
+    float y = 0.0f;  // Normalized [0, 1] image height coordinate
+};
+
+struct FaceBox {
+    float x = 0.0f;       // Normalized [0, 1]
+    float y = 0.0f;
+    float width = 0.0f;
+    float height = 0.0f;
+    float confidence = 0.0f;
+};
+
+struct PortraitLandmarks {
+    bool valid = false;
+    bool detected_by_model = false;
+    FaceBox face;
+    LandmarkPoint left_eye;
+    LandmarkPoint right_eye;
+    LandmarkPoint nose_tip;
+    LandmarkPoint mouth_left;
+    LandmarkPoint mouth_right;
+    std::vector<LandmarkPoint> jaw_contour;
+    LandmarkPoint body_left_shoulder;
+    LandmarkPoint body_right_shoulder;
+    LandmarkPoint body_left_waist;
+    LandmarkPoint body_right_waist;
+    LandmarkPoint body_left_hip;
+    LandmarkPoint body_right_hip;
+};
+
+struct WarpControlPoint {
+    float src_x = 0.0f;   // Normalized [0, 1]
+    float src_y = 0.0f;
+    float dst_x = 0.0f;
+    float dst_y = 0.0f;
+    float radius = 0.1f;  // Normalized influence radius
+    float weight = 1.0f;
+};
+
 struct Rect {
     int32_t x = 0;
     int32_t y = 0;
@@ -146,6 +201,8 @@ struct ExecutionStats {
     uint32_t nodes_executed = 0;
     uint32_t nodes_cached = 0;
     uint32_t nodes_bypassed = 0;
+    uint32_t fused_passes = 0;
+    uint32_t nodes_fused = 0;
     std::vector<NodeId> executed_nodes;
     std::unordered_map<NodeId, double> node_ms;
     MemoryStats host_memory;

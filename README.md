@@ -33,6 +33,7 @@ flowchart TD
     BACKEND --> CPU["CPU 多线程参考后端（ThreadPool + 分块并行）"]
     BACKEND --> OCL["OpenCL GPU 后端（动态加载 OpenCL.dll，已实测）"]
     BACKEND --> VK["Vulkan Compute 后端（动态加载 vulkan-1.dll + SPIR-V，已实测）"]
+    IO["基础数据准备层：stb / libtiff / LibRaw RAW / libfacedetection CNN"] --> GRAPH
 ```
 
 ### 1.2 核心设计要点
@@ -57,15 +58,19 @@ PortraitFlow/
 │   ├── image_utils.hpp                # 合成测试图、双线性缩放、PPM 导出、误差与接缝指标
 │   ├── tiling.hpp                     # TileScheduler 分块与 Halo 划分
 │   ├── backend.hpp                    # ComputeBackend 后端抽象接口与参数定义
-│   ├── graph.hpp                      # Node、ComputeGraph（DAG、脏传播、缓存、执行）
-│   ├── operators.hpp                  # Source / FrequencySplit / 3 项 P1.5 算子 / Merge
-│   └── pipeline.hpp                   # 管线构建器与 PortraitSession（预览/ROI/导出统一入口）
+│   ├── graph.hpp                      # Node、ComputeGraph（DAG、脏传播、缓存、算子融合、执行）
+│   ├── operators.hpp                  # Source / 纹理 / 色彩 / 几何形变节点（全接入 DAG）
+│   ├── io.hpp                         # 统一图像解码/编码（JPEG/PNG/BMP/TGA/PPM/TIFF/LibRaw）
+│   ├── face_analysis.hpp              # CNN 人脸与关键点检测、语义蒙版生成与合成数据器
+│   └── pipeline.hpp                   # 管线构建器（P1.5/P2 预设）与 PortraitSession
 ├── src/
 │   ├── core/                          # 图像缓冲、内存池、线程池、图像工具
-│   ├── graph/                         # DAG 调度、分块器、管线会话
-│   ├── backend/                       # CPU 多线程、OpenCL 动态加载与驻留池、Vulkan 占位、工厂
-│   └── operators/                     # 分频、磨皮、质感、水润、合并节点实现
-├── tests/                             # 自包含单元测试套件（16 项测试，接入 CTest）
+│   ├── graph/                         # DAG 调度、算子融合、分块器、管线会话
+│   ├── io/                            # stb_image / libtiff / LibRaw 解码与测试 DNG 生成
+│   ├── analysis/                      # libfacedetection CNN 人脸与语义蒙版
+│   ├── backend/                       # CPU、OpenCL、Vulkan（11 个 GLSL/SPIR-V 着色器）、工厂
+│   └── operators/                     # 纹理（磨皮/质感/水润）、色彩（4项）、几何形变（3项）
+├── tests/                             # 自包含单元测试套件（24 项测试，接入 CTest）
 ├── bench/                             # 按 ENGINE-SPEC 5.1 口径的 CLI 基准程序
 ├── examples/                          # 非破坏性编辑演示 CLI
 └── docs/
@@ -82,7 +87,8 @@ PortraitFlow/
 
 - **必需**：C++17 编译器（Visual Studio 2022 MSVC、LLVM-MinGW / Clang、或 MinGW-w64 GCC）+ CMake >= 3.16（推荐搭配 Ninja）。
 - **OpenCL GPU 后端**：**无需安装 OpenCL SDK**。引擎通过自包含最小 OpenCL 1.2 C ABI 头（`src/backend/opencl_loader.hpp`）在运行时动态加载系统 `OpenCL.dll`（Linux 下 `libOpenCL.so.1`），并实时编译内嵌 OpenCL C 内核。只要系统已安装支持 OpenCL 的显卡驱动（如 NVIDIA / AMD 驱动），即可直接启用 GPU 加速；也可通过 `-DPORTRAITFLOW_ENABLE_OPENCL=OFF` 在编译期关闭。
-- **Vulkan Compute 后端**：**无需本机预装完整 Vulkan SDK**。CMake 优先检测本机 `VulkanHeaders` / `VULKAN_SDK`，未找到时通过 `FetchContent` 自动拉取官方 `KhronosGroup/Vulkan-Headers`（`vulkan-sdk-1.4.341.0`）；着色器 GLSL 源码位于 `src/backend/shaders/*.comp`，仓库已附带由官方 `glslang 16.7.0`（`--target-env vulkan1.2 --spirv-val -O`）验证并打包的 SPIR-V 字节码头 `src/backend/shaders/vulkan_spv_shaders.hpp`。运行时通过 `src/backend/vulkan_loader.hpp` 动态加载系统 `vulkan-1.dll`（Linux 下 `libvulkan.so.1`），零 `vulkan-1.lib` 链接依赖；亦可通过 `-DPORTRAITFLOW_ENABLE_VULKAN=OFF` 关闭。
+- **Vulkan Compute 后端**：**无需本机预装完整 Vulkan SDK**。CMake 优先检测本机 `VulkanHeaders` / `VULKAN_SDK`，未找到时通过 `FetchContent` 自动拉取官方 `KhronosGroup/Vulkan-Headers`（`vulkan-sdk-1.4.341.0`）；着色器 GLSL 源码位于 `src/backend/shaders/*.comp`（共 11 个着色器，覆盖 P1.5 + P2 全算子与融合内核），仓库已附带由官方 `glslang 16.7.0`（`--target-env vulkan1.2 --spirv-val -O`）验证并打包的 SPIR-V 字节码头 `src/backend/shaders/vulkan_spv_shaders.hpp`。运行时通过 `src/backend/vulkan_loader.hpp` 动态加载系统 `vulkan-1.dll`（Linux 下 `libvulkan.so.1`），零 `vulkan-1.lib` 链接依赖；亦可通过 `-DPORTRAITFLOW_ENABLE_VULKAN=OFF` 关闭。
+- **图像解码与 CNN 人脸检测依赖（P2）**：**无需手动预装任何第三方开发库**。CMake 通过 `FetchContent` 自动拉取并静态编译 `stb`（PNG/JPEG/BMP/TGA）、`libtiff v4.7.1`、`LibRaw 0.22.3`（RAW / DNG 16-bit 显影）与 `ShiqiYu/libfacedetection`（纯 C++ CNN 人脸检测与 5 关键点定位）；构建完全自包含（可通过 `PORTRAITFLOW_ENABLE_LIBTIFF` / `LIBRAW` / `FACEDETECT` 选项开关）。
 
 > **本机验证环境说明**：本机未预装 MSVC / Windows SDK / Vulkan SDK，开发与实测使用了本机已有 `CMake 4.0.3`、`Ninja 1.12.1`（来自 `C:\Espressif\tools`），并临时下载便携版 `LLVM-MinGW (clang 23.1.7, x86_64-w64-windows-gnu UCRT)` 与官方 `glslang 16.7.0` 至会话临时目录完成编译、SPIR-V 校验与实测（未做系统安装、未改注册表、未放入本仓库）；GPU 实测通过系统已有 `OpenCL.dll` 与 `vulkan-1.dll` 运行在 `NVIDIA GeForce RTX 5060 Laptop GPU`（OpenCL 3.0 CUDA / Vulkan 1.4.329）上。
 
@@ -136,25 +142,26 @@ ctest --test-dir build --output-on-failure -V
 完整实测表格与方法说明见 [docs/benchmark-results.md](docs/benchmark-results.md)。
 
 - **实测硬件**：32 逻辑线程 CPU；`NVIDIA GeForce RTX 5060 Laptop GPU`（OpenCL 3.0 CUDA 26 CUs 8150 MB；Vulkan 1.4.329 DEVICE_LOCAL 7899 MB）
-- **边界声明**：所有基准数据基于程序生成的**合成人像测试图**（用于算法正确性、分块接缝与性能验证，**不代表真实照片画质验收**）；`5 / 9 / 15` 项效果叠加通过复用 P1.5 三项算子的不同参数实例进行**架构扩展性模拟**，**不代表 15 种不同美颜算法**。
+- **边界声明**：所有基准数据基于程序生成的**合成人像测试图**（用于算法正确性、分块接缝与性能验证，**不代表真实照片画质验收**）；`0..9` 项效果叠加全部来自已实现的 **9 个不同 P2 算子**，仅 `15` 项在 10 个独立算子池（纹理 3 + 色彩 4 + 几何 3）基础上叠加 5 个多参数实例以测试大图扩展性。
 
-关键实测指标（`tile_size = 256`，3 项 P1.5 效果共享管线，中位数）：
+关键实测指标（`tile_size = 256`，3 项 P2 跨组效果 `SkinSmoothing + SkinTone + FaceSlim`，中位数）：
 
 | 场景 | CPU (32 线程) | OpenCL GPU (含 D2H / 驻留) | Vulkan GPU (含 D2H / 驻留) |
 | --- | ---: | ---: | ---: |
-| 预览档 `1920x1280` 首次冷缓存 | 87.53 ms | 24.63 ms / — | 30.49 ms / — |
-| 预览档 `1920x1280` 热缓存命中 | 0.002 ms | 0.006 ms / — | 0.003 ms / — |
-| 预览档 `1920x1280` 稳态全量重算 | 68.59 ms | 15.38 ms / **7.98 ms** | 12.81 ms / **3.13 ms** |
-| 预览档 `1920x1280` 仅调末节点增量重算 | 10.78 ms | 9.74 ms / **3.47 ms** | 9.44 ms / **1.17 ms** |
-| 100% 原像素 ROI `1280x720`（33MP 图）稳态 | 61.67 ms | 9.60 ms / **3.56 ms** | 15.35 ms / **6.19 ms** |
-| 100% 原像素 ROI 增量末节点 | 4.04 ms | 6.43 ms / **1.03 ms** | 8.33 ms / **0.539 ms** |
-| 33MP 全尺寸导出 `7008x4672` 首次冷缓存 | 1434.86 ms | 299.99 ms / — | 345.75 ms / — |
-| 33MP 全尺寸导出稳态全量重算 | 901.17 ms | 169.33 ms / **89.67 ms** | 325.02 ms / **167.39 ms** |
+| 预览档 `1920x1280` 首次冷缓存 | 250.59 ms | 26.75 ms / — | 27.81 ms / — |
+| 预览档 `1920x1280` 热缓存命中 | 0.018 ms | 0.021 ms / — | 0.022 ms / — |
+| 预览档 `1920x1280` 稳态全量重算 | 262.66 ms | 13.80 ms / **7.34 ms** | 13.43 ms / **3.56 ms** |
+| 预览档 `1920x1280` 仅调末节点增量重算 | 19.21 ms | 7.90 ms / **1.20 ms** | 8.83 ms / **0.442 ms** |
+| 100% 原像素 ROI `1280x720`（33MP 图）稳态 | 124.65 ms | 11.84 ms / **3.41 ms** | 13.01 ms / **4.09 ms** |
+| 100% 原像素 ROI 增量末节点 | 9.63 ms | 6.53 ms / **0.468 ms** | 7.51 ms / **0.158 ms** |
+| 33MP 全尺寸导出 `7008x4672` 首次冷缓存 | 3190.43 ms | 320.09 ms / — | 291.04 ms / — |
+| 33MP 全尺寸导出稳态全量重算 | 3014.52 ms | 202.85 ms / **118.43 ms** | 212.08 ms / **80.71 ms** |
 
-多效果共享收益、增量重算与关键路径实测（预览档 `1920x1280`）：
-- **共享频率基收益（15 项扩展性模拟）**：CPU 从 `551.05 ms` 降至 `229.21 ms`（**2.40x，节省 58.4%**）；OpenCL 从 `72.62 ms` 降至 `24.68 ms`（**2.94x，节省 66.0%**）；Vulkan 从 `40.02 ms` 降至 `20.56 ms`（**1.95x，节省 48.6%**，新增效果边际耗时仅 `0.436 ms/eff`）。
-- **增量重算收益（15 项仅改末节点，执行 `2 / 18` 节点）**：CPU **23.39x**（`10.40 ms` vs `243.29 ms`）；OpenCL GPU 驻留 **9.40x**（`2.56 ms` vs `24.07 ms`）；Vulkan GPU 驻留 **9.87x**（`1.08 ms` vs `10.67 ms`，GPU 硬件 Kernel `0.801 ms`）。
-- **P0 关键路径定位与 P1 Vulkan 验证**（详见 [docs/p0-bottleneck-analysis.md](docs/p0-bottleneck-analysis.md)）：CPU / OpenCL / Vulkan 三端均通过 `max_abs < 1e-3, rmse < 1e-4` 数值一致性校验，OpenCL 与 Vulkan 在 5 项串联下均为 `ensure_host_output=true` 仅 1 次 D2H（37.5 MB）、`ensure_host_output=false` 零 D2H。
+多效果共享收益、增量重算与算子融合实测（预览档 `1920x1280`）：
+- **共享频率基收益（15 项 P2 全算子混合叠加）**：CPU 从 `921.28 ms` 降至 `605.60 ms`（**1.52x，节省 34.3%**）；OpenCL 从 `35.31 ms` 降至 `25.13 ms`（**1.40x，节省 28.8%**，`9..15` 边际 `1.04 ms/eff`）；Vulkan 从 `22.37 ms` 降至 `17.13 ms`（**1.31x，节省 23.4%**，`9..15` 边际仅 `0.588 ms/eff`）。
+- **算子融合收益（`enable_fusion=true` vs `false`，8 项连续像素算子 2 次融合派发 `9` 节点）**：OpenCL GPU 驻留 `11.79 ms -> 3.54 ms`（**3.33x，节省 70.0%**，含 D2H `1.86x`）；Vulkan GPU 驻留 `4.79 ms -> 1.79 ms`（**2.67x，节省 62.6%**，含 D2H `1.33x`）。10 项全不同 P2 管线融合 7 个节点：OpenCL 驻留 **1.74x**（`8.12 ms`），Vulkan 驻留 **1.52x**（`3.57 ms`）。
+- **增量重算收益（15 项仅改末节点 `Brightening_2`，执行 `1 / 18` 节点）**：CPU **28.81x**（`19.57 ms` vs `563.83 ms`）；OpenCL GPU 驻留 **18.19x**（`1.16 ms` vs `21.04 ms`）；Vulkan GPU 驻留 **19.20x**（`0.375 ms` vs `7.20 ms`）。
+- **三后端一致性**：CPU / OpenCL / Vulkan 全 10 项 P2 算子及融合路径均通过单元一致性验收，GPU 资源池 5-Effect 串联满足 `ensure_host_output=true` 仅 1 次 D2H、`ensure_host_output=false` 零 D2H。
 
 ---
 
@@ -171,17 +178,18 @@ ctest --test-dir build --output-on-failure -V
 | **P1.5** | 无缝图块化（Tiling）与 Halo 传播 | **已完成** | 逆拓扑序反推各节点 Halo，支持任意块尺寸（单测覆盖 `0/64/97/128`）零接缝与局部 ROI 精确一致。 |
 | **P1.5** | 内存池与显存池资源管理 | **已完成** | `HostBufferPool` 与 `OpenCLBufferPool` 按桶复用，单测验证池命中率、峰值受控及 GPU 零中间读回。 |
 | **P1.5** | 三项示例算子与频率分解共享 | **已完成** | 高低频磨皮、质感、水润三项算子接入统一 DAG 并真实共享 `FrequencySplitNode`；支持 0–15 项扩展性模拟基准。 |
-| **P1.5** | 算子融合（Operator Fusion） | **未完成** | 当前各像素级算子（磨皮/质感/水润/合并）仍分步独立 Kernel 派发，尚未做多算子自动 Kernel 融合（如将相邻像素级算子合并为单次显存读写）。 |
-| **P2** | 剩余人像精修算子迁移 | **未完成** | 色彩类（肤色、美白、红润、提亮）、几何形变类（瘦脸、五官、身体形变）尚未接入。 |
-| **P3** | 基础数据准备层（RAW 显影 / 人脸与人体识别 / 静态语义蒙版） | **未完成** | 当前仅有内置合成图与简化肤色权重函数，未接入 LibRaw/RAW 解码、人脸关键点/语义分割模型及 ICC 色彩管理。 |
-| **P3** | 异步任务调度、换片预加载与 GPU 直显画布交换 | **未完成** | 当前为同步图执行接口；从基准可见预览档 PCIe D2H 回读占约 5–6 ms，后续需接图形上下文零回读直显与异步取消队列。 |
-| **P4** | 深度计算优化（Halide / 自定义融合编译器） | **未完成** | 按文档定位保留在 P4 按需评估阶段。 |
+| **P1.5** | 算子融合（Operator Fusion） | **已完成** | 通过 `ExecuteOptions::enable_fusion` 自动将连续无蒙版频率算子链（含可选 `FrequencyMerge`）及连续色彩算子链折叠为单 Kernel Dispatch（CPU / OpenCL / Vulkan 全支持并验证一致性 `< 5e-4`，GPU 驻留实测最高提速 **3.33x**）。 |
+| **P2** | 剩余人像精修算子迁移（纹理 4 / 色彩 4 / 几何形变 3） | **已完成** | 已补全色彩组（肤色/美白/红润/提亮 + 严格选区蒙版端口）与几何组（Wendland C2 + Catmull-Rom 双三次形变内核 + 瘦脸/五官/美体 + 关键点端口编码），CPU / OpenCL / Vulkan 三端通过单调性、零接缝分块、增量重算与数值一致性单测。 |
+| **P2** | 基础数据准备层（图像编解码 / LibRaw RAW / CNN 人脸检测与语义蒙版） | **已完成** | 支持 JPEG/PNG/BMP/TGA/PPM/TIFF 读写，静态集成 `LibRaw 0.22.3` 解码 16-bit RAW/DNG（含 DNG 单测验证），静态集成 `libfacedetection` CNN 实现真实人脸检测 + 5 关键点 + 语义蒙版生成（`FaceAnalysisNode`）。 |
+| **P3** | 编辑会话持久化 / ICC 色彩管理 / 多级缓存与异步优先级调度 | **未完成** | 待下一阶段（P3）实现：JSON 会话保存/还原、线性工作空间 + sRGB/Display P3 + `lcms2` ICC 嵌入、L1/L2/L3 缓存策略、异步优先级调度器（预览 > 缩略图 > 批量导出）及批量 CLI。 |
+| **P4** | Halide 按需评估与干净环境可复现构建终验 | **未完成** | 按文档口径保留在 P4 进行实测评估与干净克隆复现验证（仅实测显著优于现有后端才接入）。 |
+
+> **待外部条件说明（诚实边界）**：「在朋友现有宿主软件上做集成」及「拿真实人像样片对照原算法做画质主观验收」依赖外部工程源码接口与实拍样片（需提供宿主工程集成接口定义、测试 RAW/JPEG 样片集及原算法预期对比基准），本仓库内已完成与 UI 解耦的独立引擎与合成图/DNG 自动化验收。
 
 ---
 
 ## 5. 后续开发路线
 
-1. **补齐 P1 Vulkan Compute 后端**：安装 Vulkan SDK（`vulkan/vulkan.h` + `glslc`），将现有 6 个内核编译为 SPIR-V，接入统一 `ComputeBackend` 与设备内存池，并与 OpenCL / CPU 做同口径基准与误差对比。
-2. **落地 P1.5/P3 像素级算子融合**：在图编译期将连续无 Halo 节点（如 `TextureEnhance -> Hydration -> FrequencyMerge`）自动融合为单个 GPU 内核，消除中间显存读写，进一步压低多效果边际耗时。
-3. **推进 P2 算子迁移与真实照片画质验收**：接入真实 RAW/JPEG 解码与色彩管理（sRGB / Display P3 / 线性工作空间），逐步迁移肤色、美白、几何形变等算子，并用真实人像照片建立画质与精度容差回归集。
-4. **完善 P3 全链路调度与零回读渲染**：引入可取消的异步任务调度器（防滑块拖拽堆积）、后台换片预加载，以及与上层渲染画布共享 GPU 纹理/显存句柄，消除预览路径的 PCIe D2H 回读开销。
+1. **推进 P3 全链路与并发调度（下一阶段）**：实现非破坏性 JSON 编辑会话往返（逐像素一致）、`lcms2` 线性/sRGB/Display P3 色彩管理与 PNG/JPEG/TIFF ICC 嵌入、L1/L2/L3 多级缓存防误复用规则、优先级异步调度器与多图批量队列 CLI，并优化导出主机内存池复用以消除 P0 定位的 `~17–28 ms` 裸分配开销。
+2. **推进 P4 Halide 评估与洁净复现验收**：使用单个代表性算子评估 Halide 与现有 CPU/OpenCL/Vulkan 同口径性能对比，并执行全空白目录 `git clone` 独立构建验证。
+3. **外部集成与画质终验（待外部条件）**：接入好友宿主应用渲染画布（零回读纹理交换），并使用好友提供的实拍样片对磨皮/肤色/形变参数做视觉画质回归校准。

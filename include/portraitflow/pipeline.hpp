@@ -11,10 +11,33 @@
 namespace portraitflow {
 
 enum class EffectKind {
+    // Texture group (P1.5)
     SkinSmoothing = 0,
     TextureEnhance = 1,
-    Hydration = 2
+    Hydration = 2,
+    // Color group (P2)
+    SkinTone = 3,
+    Whitening = 4,
+    Rosiness = 5,
+    Brightening = 6,
+    // Geometry group (P2)
+    FaceSlim = 7,
+    FacialFeature = 8,
+    BodySlim = 9
 };
+
+inline bool is_texture_effect(EffectKind k) {
+    return k == EffectKind::SkinSmoothing || k == EffectKind::TextureEnhance || k == EffectKind::Hydration;
+}
+
+inline bool is_color_effect(EffectKind k) {
+    return k == EffectKind::SkinTone || k == EffectKind::Whitening ||
+           k == EffectKind::Rosiness || k == EffectKind::Brightening;
+}
+
+inline bool is_geometry_effect(EffectKind k) {
+    return k == EffectKind::FaceSlim || k == EffectKind::FacialFeature || k == EffectKind::BodySlim;
+}
 
 struct EffectSpec {
     EffectKind kind = EffectKind::SkinSmoothing;
@@ -26,24 +49,30 @@ struct EffectSpec {
 struct BuiltPipeline {
     ComputeGraph graph;
     NodeId source_id = kInvalidNodeId;
-    NodeId split_id = kInvalidNodeId;  // kInvalidNodeId in unshared mode or 0-effect graph
-    NodeId merge_id = kInvalidNodeId;  // kInvalidNodeId in unshared mode or 0-effect graph
+    NodeId face_analysis_id = kInvalidNodeId;
+    NodeId split_id = kInvalidNodeId;  // kInvalidNodeId in unshared mode or when no texture effects
+    NodeId merge_id = kInvalidNodeId;  // kInvalidNodeId in unshared mode or when no texture effects
     NodeId output_id = kInvalidNodeId;
     std::string output_port = "image";
     std::vector<NodeId> effect_ids;
     bool shared_basis = true;
 };
 
-// Builds a unified PortraitFlow DAG for the given list of effects.
-// shared_basis=true:  Source -> FrequencySplit -> Effect_1(L,H) -> ... -> Effect_N(L,H) -> FrequencyMerge
-// shared_basis=false: Source -> Effect_1(image) -> ... -> Effect_N(image)  (each runs its own split+merge)
+// Builds a unified PortraitFlow DAG for any combination of Texture, Color, and Geometry effects.
+// shared_basis=true shares a single FrequencySplit/Merge across texture effects and optionally connects
+// FaceAnalysisNode semantic masks & landmarks to Color/Geometry effects.
 BuiltPipeline build_portrait_pipeline(ConstImagePtr source_image,
                                       const std::vector<EffectSpec>& effects,
                                       bool shared_basis = true,
-                                      float split_sigma = 4.0f);
+                                      float split_sigma = 4.0f,
+                                      bool with_face_analysis = false);
 
-// Standard 3-effect P1.5 preset (SkinSmoothing + TextureEnhance + Hydration).
+// Standard 3-effect P1.5 preset (SkinSmoothing + TextureEnhance + Hydration, cycling for >3).
 std::vector<EffectSpec> make_p15_effect_specs(size_t count);
+
+// Diverse P2 preset drawing distinct operators across Texture + Color + Geometry (up to 10 distinct +
+// parameterized extra passes for 15-effect scaling).
+std::vector<EffectSpec> make_p2_effect_specs(size_t count);
 
 // High-level session sharing one unified graph & algorithm semantics across preview, ROI, and full export.
 class PortraitSession {
@@ -51,7 +80,8 @@ public:
     PortraitSession(ConstImagePtr full_res_source,
                     const std::vector<EffectSpec>& effects,
                     bool shared_basis = true,
-                    float split_sigma = 4.0f);
+                    float split_sigma = 4.0f,
+                    bool with_face_analysis = false);
 
     ComputeGraph& graph() { return pipeline_.graph; }
     const ComputeGraph& graph() const { return pipeline_.graph; }
@@ -61,21 +91,18 @@ public:
     bool set_effect_param(size_t effect_index, const std::string& key, ParamValue value);
     bool set_effect_enabled(size_t effect_index, bool enabled);
 
-    // Renders at full resolution through the unified graph.
     ConstImagePtr render_export(ComputeBackend& backend, HostBufferPool& host_pool,
                                 int32_t tile_size = 256, bool ensure_host = true,
-                                ExecutionStats* stats = nullptr);
+                                ExecutionStats* stats = nullptr, bool enable_fusion = false);
 
-    // Renders a 100% original-pixel ROI crop (only tiles intersecting ROI are computed).
     ConstImagePtr render_roi(const Rect& roi, ComputeBackend& backend, HostBufferPool& host_pool,
                              int32_t tile_size = 256, bool ensure_host = true,
-                             ExecutionStats* stats = nullptr);
+                             ExecutionStats* stats = nullptr, bool enable_fusion = false);
 
-    // Renders a downscaled preview using the EXACT same graph and scaled spatial parameters.
     ConstImagePtr render_preview(int32_t preview_width, int32_t preview_height,
                                  ComputeBackend& backend, HostBufferPool& host_pool,
                                  int32_t tile_size = 256, bool ensure_host = true,
-                                 ExecutionStats* stats = nullptr);
+                                 ExecutionStats* stats = nullptr, bool enable_fusion = false);
 
 private:
     ConstImagePtr full_source_;

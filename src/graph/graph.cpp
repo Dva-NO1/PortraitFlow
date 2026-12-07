@@ -493,7 +493,9 @@ ConstImagePtr ComputeGraph::execute(NodeId output_node,
             const auto& dst_node = nodes_.at(dst_id);
             const Rect dst_req = node_roi[dst_id];
             const int32_t halo =
-                dst_node->is_enabled() ? std::max<int32_t>(0, dst_node->halo_radius(opts.resolution_scale)) : 0;
+                dst_node->is_enabled()
+                    ? std::max<int32_t>(0, dst_node->halo_radius_for_size(img_w, img_h, opts.resolution_scale))
+                    : 0;
             const Rect upstream_req =
                 dst_req.empty() ? Rect{} : dst_req.expanded(halo, img_w, img_h);
 
@@ -512,35 +514,106 @@ ConstImagePtr ComputeGraph::execute(NodeId output_node,
         }
     }
 
-    // Execute required nodes in deterministic topological order with fine-grained caching.
-    for (NodeId id : order) {
-        const auto& node = nodes_.at(id);
-        const Rect req_roi = node_roi[id];
-
+    auto is_cache_hit = [&](NodeId id) -> bool {
+        if (opts.force_full_recompute || is_dirty(id)) {
+            return false;
+        }
         auto cache_it = cache_.find(id);
-        bool cache_hit = false;
-        if (!opts.force_full_recompute &&
-            !is_dirty(id) &&
-            cache_it != cache_.end() &&
-            cache_it->second.valid &&
-            cache_it->second.backend_type == backend.type() &&
-            std::fabs(cache_it->second.resolution_scale - opts.resolution_scale) <= 1e-6f) {
-            if (req_roi.empty()) {
-                cache_hit = cache_it->second.roi.empty() ||
-                            (img_w > 0 && img_h > 0 &&
-                             rect_contains(cache_it->second.roi, Rect{0, 0, img_w, img_h}));
-            } else {
-                cache_hit = rect_contains(cache_it->second.roi, req_roi);
+        if (cache_it == cache_.end() || !cache_it->second.valid ||
+            cache_it->second.backend_type != backend.type() ||
+            std::fabs(cache_it->second.resolution_scale - opts.resolution_scale) > 1e-6f) {
+            return false;
+        }
+        const Rect& req_roi = node_roi[id];
+        if (req_roi.empty()) {
+            return cache_it->second.roi.empty() ||
+                   (img_w > 0 && img_h > 0 &&
+                    rect_contains(cache_it->second.roi, Rect{0, 0, img_w, img_h}));
+        }
+        return rect_contains(cache_it->second.roi, req_roi);
+    };
+
+    // Determine which un-cached nodes are actually required to compute output_node
+    // (critical so warm passes skip intermediate nodes whose buffers were fused away).
+    std::unordered_set<NodeId> needed;
+    if (!is_cache_hit(output_node)) {
+        needed.insert(output_node);
+        for (auto rit = order.rbegin(); rit != order.rend(); ++rit) {
+            const NodeId dst_id = *rit;
+            if (needed.find(dst_id) == needed.end()) {
+                continue;
+            }
+            auto inc_it = incoming_.find(dst_id);
+            if (inc_it == incoming_.end()) {
+                continue;
+            }
+            for (const auto& binding : inc_it->second) {
+                const NodeId src_id = binding.second.node;
+                if (!is_cache_hit(src_id)) {
+                    needed.insert(src_id);
+                }
             }
         }
+    }
 
-        if (cache_hit) {
-            ++stats.nodes_cached;
-            stats.node_ms[id] = 0.0;
-            continue;
+    auto get_binding = [&](NodeId dst_id, const std::string& port, PortRef& out_ref) -> bool {
+        auto inc_it = incoming_.find(dst_id);
+        if (inc_it == incoming_.end()) {
+            return false;
         }
+        auto p_it = inc_it->second.find(port);
+        if (p_it == inc_it->second.end()) {
+            return false;
+        }
+        out_ref = p_it->second;
+        return true;
+    };
 
-        // Gather upstream outputs before releasing this node's own previous cache buffers.
+    auto has_port_bound = [&](NodeId dst_id, const std::string& port) -> bool {
+        PortRef dummy;
+        return get_binding(dst_id, port, dummy);
+    };
+
+    auto has_single_outgoing = [&](NodeId src_id, NodeId expected_dst) -> bool {
+        auto out_it = outgoing_.find(src_id);
+        return out_it != outgoing_.end() &&
+               out_it->second.size() == 1 &&
+               out_it->second.find(expected_dst) != out_it->second.end();
+    };
+
+    auto extract_freq_op = [](const Node* n, FusedFreqOp& out_op) -> bool {
+        if (const auto* tex = dynamic_cast<const TextureEnhanceNode*>(n)) {
+            out_op = tex->to_fused_op();
+            return true;
+        }
+        if (const auto* hyd = dynamic_cast<const HydrationNode*>(n)) {
+            out_op = hyd->to_fused_op();
+            return true;
+        }
+        return false;
+    };
+
+    auto extract_color_op = [](const Node* n, FusedColorOp& out_op) -> bool {
+        if (const auto* st = dynamic_cast<const SkinToneNode*>(n)) {
+            out_op = st->to_fused_op();
+            return true;
+        }
+        if (const auto* wh = dynamic_cast<const WhiteningNode*>(n)) {
+            out_op = wh->to_fused_op();
+            return true;
+        }
+        if (const auto* rs = dynamic_cast<const RosinessNode*>(n)) {
+            out_op = rs->to_fused_op();
+            return true;
+        }
+        if (const auto* br = dynamic_cast<const BrighteningNode*>(n)) {
+            out_op = br->to_fused_op();
+            return true;
+        }
+        return false;
+    };
+
+    auto gather_inputs = [&](NodeId id) {
         std::unordered_map<std::string, ConstImagePtr> inputs;
         auto inc_it = incoming_.find(id);
         if (inc_it != incoming_.end()) {
@@ -556,7 +629,271 @@ ConstImagePtr ComputeGraph::execute(NodeId output_node,
                 }
             }
         }
+        return inputs;
+    };
 
+    auto clear_cache_range = [&](size_t start_idx, size_t end_idx) {
+        for (size_t k = start_idx; k <= end_idx; ++k) {
+            auto c_it = cache_.find(order[k]);
+            if (c_it != cache_.end()) {
+                c_it->second.outputs.clear();
+                c_it->second.valid = false;
+            }
+        }
+    };
+
+    auto commit_fused_pass = [&](size_t start_idx,
+                                 size_t end_idx,
+                                 double pass_ms,
+                                 const Rect& fused_roi,
+                                 std::unordered_map<std::string, ConstImagePtr> outputs) {
+        const size_t run_len = end_idx - start_idx + 1;
+        ++stats.fused_passes;
+        stats.nodes_fused += static_cast<uint32_t>(run_len);
+        stats.nodes_executed += static_cast<uint32_t>(run_len);
+        for (size_t k = start_idx; k <= end_idx; ++k) {
+            const NodeId nid = order[k];
+            nodes_.at(nid)->increment_execution_count();
+            stats.executed_nodes.push_back(nid);
+            stats.node_ms[nid] = (k == end_idx) ? pass_ms : 0.0;
+            dirty_nodes_.erase(nid);
+        }
+
+        CacheEntry entry;
+        entry.outputs = std::move(outputs);
+        entry.backend_type = backend.type();
+        entry.resolution_scale = opts.resolution_scale;
+        entry.roi = fused_roi;
+        entry.valid = true;
+        cache_[order[end_idx]] = std::move(entry);
+    };
+
+    // Execute required nodes in deterministic topological order with fine-grained caching & optional fusion.
+    constexpr size_t kMaxFusedOps = 64;
+    for (size_t i = 0; i < order.size(); ++i) {
+        const NodeId id = order[i];
+        const auto& node = nodes_.at(id);
+        const Rect req_roi = node_roi[id];
+
+        if (needed.find(id) == needed.end()) {
+            ++stats.nodes_cached;
+            stats.node_ms[id] = 0.0;
+            continue;
+        }
+
+        // === P1.5 Operator Fusion: Case A (Contiguous shared-band frequency ops + optional Merge) ===
+        if (opts.enable_fusion && node->is_enabled() && node->is_fusible_freq_op() &&
+            !has_port_bound(id, "mask") && !has_port_bound(id, "image")) {
+            FusedFreqOp first_op;
+            if (has_port_bound(id, "low") && has_port_bound(id, "high") &&
+                extract_freq_op(node.get(), first_op)) {
+                std::vector<FusedFreqOp> ops;
+                ops.push_back(first_op);
+                size_t end_idx = i;
+                bool has_merge = false;
+                FrequencyMergeParams merge_params;
+
+                for (size_t j = i + 1; j < order.size(); ++j) {
+                    const NodeId prev_id = order[j - 1];
+                    const NodeId curr_id = order[j];
+                    const auto& curr_node = nodes_.at(curr_id);
+                    if (!curr_node->is_enabled() || needed.find(curr_id) == needed.end() ||
+                        !has_single_outgoing(prev_id, curr_id)) {
+                        break;
+                    }
+
+                    PortRef c_low;
+                    PortRef c_high;
+                    if (!get_binding(curr_id, "low", c_low) || !get_binding(curr_id, "high", c_high) ||
+                        c_low.node != prev_id || c_low.port != "low" ||
+                        c_high.node != prev_id || c_high.port != "high") {
+                        break;
+                    }
+
+                    if (curr_node->is_fusible_freq_op() && ops.size() < kMaxFusedOps &&
+                        !has_port_bound(curr_id, "mask") && !has_port_bound(curr_id, "image")) {
+                        FusedFreqOp next_op;
+                        if (!extract_freq_op(curr_node.get(), next_op)) {
+                            break;
+                        }
+                        ops.push_back(next_op);
+                        end_idx = j;
+                    } else if (const auto* merge_node = dynamic_cast<const FrequencyMergeNode*>(curr_node.get())) {
+                        has_merge = true;
+                        merge_params = merge_node->to_merge_params();
+                        end_idx = j;
+                        break;
+                    } else {
+                        break;
+                    }
+                }
+
+                const size_t run_len = end_idx - i + 1;
+                if (run_len >= 2) {
+                    auto head_inputs = gather_inputs(id);
+                    ConstImagePtr in_low = head_inputs["low"];
+                    ConstImagePtr in_high = head_inputs["high"];
+                    if (!in_low || !in_high) {
+                        throw std::runtime_error("ComputeGraph::execute (fused freq): missing 'low' or 'high' input");
+                    }
+                    if (in_low->width() != in_high->width() || in_low->height() != in_high->height()) {
+                        throw std::runtime_error("ComputeGraph::execute (fused freq): low/high dimensions mismatch");
+                    }
+
+                    clear_cache_range(i, end_idx);
+
+                    const int32_t W = in_low->width();
+                    const int32_t H = in_low->height();
+                    const NodeId tail_id = order[end_idx];
+                    const Rect fused_roi = node_roi[tail_id];
+                    const bool device_only = (backend.type() != BackendType::CPU);
+
+                    ImagePtr out_img;
+                    ImagePtr out_low;
+                    ImagePtr out_high;
+                    if (has_merge) {
+                        out_img = backend.create_buffer(W, H, host_pool, device_only);
+                    } else {
+                        out_low = backend.create_buffer(W, H, host_pool, device_only);
+                        out_high = backend.create_buffer(W, H, host_pool, device_only);
+                    }
+
+                    const PhaseTimingStats before_bt = backend.timing_stats();
+                    const auto pass_t0 = std::chrono::steady_clock::now();
+                    if (W > 0 && H > 0) {
+                        backend.fused_freq_pipeline(*in_low,
+                                                    *in_high,
+                                                    ops,
+                                                    has_merge ? &merge_params : nullptr,
+                                                    out_low.get(),
+                                                    out_high.get(),
+                                                    out_img.get(),
+                                                    opts.tile_size,
+                                                    fused_roi);
+                    }
+                    const auto pass_t1 = std::chrono::steady_clock::now();
+                    const PhaseTimingStats after_bt = backend.timing_stats();
+                    const double pass_ms = std::chrono::duration<double, std::milli>(pass_t1 - pass_t0).count();
+                    const double transfer_delta = std::max(
+                        0.0,
+                        (after_bt.h2d_ms - before_bt.h2d_ms) +
+                            (after_bt.d2h_ms - before_bt.d2h_ms) +
+                            (after_bt.sync_wait_ms - before_bt.sync_wait_ms));
+                    const double pure_compute = std::max(0.0, pass_ms - transfer_delta);
+                    if (has_merge) {
+                        const double comp_frac = 1.0 / static_cast<double>(ops.size() + 1u);
+                        stats.phases.composite_ms += pure_compute * comp_frac;
+                        stats.phases.compute_ms += pure_compute * (1.0 - comp_frac);
+                    } else {
+                        stats.phases.compute_ms += pure_compute;
+                    }
+
+                    std::unordered_map<std::string, ConstImagePtr> fused_outputs;
+                    if (has_merge) {
+                        fused_outputs["image"] = std::move(out_img);
+                    } else {
+                        fused_outputs["low"] = std::move(out_low);
+                        fused_outputs["high"] = std::move(out_high);
+                    }
+                    commit_fused_pass(i, end_idx, pass_ms, fused_roi, std::move(fused_outputs));
+
+                    i = end_idx;
+                    continue;
+                }
+            }
+        }
+
+        // === P1.5/P2 Operator Fusion: Case B (Contiguous color ops sharing optional mask) ===
+        if (opts.enable_fusion && node->is_enabled() && node->is_fusible_color_op()) {
+            PortRef first_mask_ref;
+            const bool has_first_mask = get_binding(id, "mask", first_mask_ref);
+            FusedColorOp first_op;
+            if (has_port_bound(id, "image") && extract_color_op(node.get(), first_op)) {
+                std::vector<FusedColorOp> ops;
+                ops.push_back(first_op);
+                size_t end_idx = i;
+
+                for (size_t j = i + 1; j < order.size() && ops.size() < kMaxFusedOps; ++j) {
+                    const NodeId prev_id = order[j - 1];
+                    const NodeId curr_id = order[j];
+                    const auto& curr_node = nodes_.at(curr_id);
+                    if (!curr_node->is_enabled() || needed.find(curr_id) == needed.end() ||
+                        !curr_node->is_fusible_color_op() || !has_single_outgoing(prev_id, curr_id)) {
+                        break;
+                    }
+
+                    PortRef c_img;
+                    if (!get_binding(curr_id, "image", c_img) ||
+                        c_img.node != prev_id || c_img.port != "image") {
+                        break;
+                    }
+
+                    PortRef c_mask;
+                    const bool has_curr_mask = get_binding(curr_id, "mask", c_mask);
+                    if (has_curr_mask != has_first_mask ||
+                        (has_first_mask && !(c_mask == first_mask_ref))) {
+                        break;
+                    }
+
+                    FusedColorOp next_op;
+                    if (!extract_color_op(curr_node.get(), next_op)) {
+                        break;
+                    }
+                    ops.push_back(next_op);
+                    end_idx = j;
+                }
+
+                const size_t run_len = end_idx - i + 1;
+                if (run_len >= 2) {
+                    auto head_inputs = gather_inputs(id);
+                    ConstImagePtr in_img = head_inputs["image"];
+                    ConstImagePtr in_mask = has_first_mask ? head_inputs["mask"] : nullptr;
+                    if (!in_img) {
+                        throw std::runtime_error("ComputeGraph::execute (fused color): missing 'image' input");
+                    }
+                    if (in_mask && (in_mask->width() != in_img->width() || in_mask->height() != in_img->height())) {
+                        throw std::runtime_error("ComputeGraph::execute (fused color): mask dimensions mismatch");
+                    }
+
+                    clear_cache_range(i, end_idx);
+
+                    const int32_t W = in_img->width();
+                    const int32_t H = in_img->height();
+                    const NodeId tail_id = order[end_idx];
+                    const Rect fused_roi = node_roi[tail_id];
+                    const bool device_only = (backend.type() != BackendType::CPU);
+                    ImagePtr out_img = backend.create_buffer(W, H, host_pool, device_only);
+
+                    const PhaseTimingStats before_bt = backend.timing_stats();
+                    const auto pass_t0 = std::chrono::steady_clock::now();
+                    if (W > 0 && H > 0) {
+                        backend.fused_color_pipeline(
+                            *in_img, in_mask.get(), ops, *out_img, opts.tile_size, fused_roi);
+                    }
+                    const auto pass_t1 = std::chrono::steady_clock::now();
+                    const PhaseTimingStats after_bt = backend.timing_stats();
+                    const double pass_ms = std::chrono::duration<double, std::milli>(pass_t1 - pass_t0).count();
+                    const double transfer_delta = std::max(
+                        0.0,
+                        (after_bt.h2d_ms - before_bt.h2d_ms) +
+                            (after_bt.d2h_ms - before_bt.d2h_ms) +
+                            (after_bt.sync_wait_ms - before_bt.sync_wait_ms));
+                    stats.phases.compute_ms += std::max(0.0, pass_ms - transfer_delta);
+
+                    std::unordered_map<std::string, ConstImagePtr> fused_outputs;
+                    fused_outputs["image"] = std::move(out_img);
+                    commit_fused_pass(i, end_idx, pass_ms, fused_roi, std::move(fused_outputs));
+
+                    i = end_idx;
+                    continue;
+                }
+            }
+        }
+
+        // Gather upstream outputs before releasing this node's own previous cache buffers.
+        std::unordered_map<std::string, ConstImagePtr> inputs = gather_inputs(id);
+
+        auto cache_it = cache_.find(id);
         if (cache_it != cache_.end()) {
             cache_it->second.outputs.clear();
             cache_it->second.valid = false;

@@ -1,0 +1,143 @@
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer SrcBuf { vec4 src[]; };
+layout(std430, set = 0, binding = 1) readonly buffer MaskBuf { vec4 mask_buf[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer OutImgBuf { vec4 out_img[]; };
+layout(std430, set = 0, binding = 3) readonly buffer OpsBuf { vec4 ops[]; };
+
+layout(push_constant) uniform PC {
+    int width;
+    int roi_x;
+    int roi_y;
+    int roi_w;
+    int roi_h;
+    int num_ops;
+    int has_mask;
+} pc;
+
+float pf_clamp(float x, float lo, float hi) {
+    return min(max(x, lo), hi);
+}
+
+float pf_luma(float r, float g, float b) {
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+float pf_smoothstep(float e0, float e1, float x) {
+    float denom = e1 - e0;
+    if (denom <= 0.0) {
+        return x >= e1 ? 1.0 : 0.0;
+    }
+    float t = pf_clamp((x - e0) / denom, 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+float pf_skin_weight(float r, float g, float b) {
+    float rg = pf_smoothstep(0.01, 0.14, r - g);
+    float gb = pf_smoothstep(-0.02, 0.10, g - b);
+    float rb = pf_smoothstep(0.03, 0.22, r - b);
+    float lum = pf_luma(r, g, b);
+    float lum_w = pf_smoothstep(0.05, 0.18, lum) * (1.0 - pf_smoothstep(0.88, 0.99, lum));
+    return pf_clamp(rg * gb * rb * lum_w, 0.0, 1.0);
+}
+
+float pf_protect_mask(float r, float g, float b, int has_mask, float mask_val, float skin_protect) {
+    float sw = pf_skin_weight(r, g, b);
+    float sp = pf_clamp(skin_protect, 0.0, 1.0);
+    if (has_mask != 0) {
+        float gate = pf_clamp(mask_val, 0.0, 1.0);
+        return gate * ((1.0 - sp) + sp * (0.35 + 0.65 * sw));
+    }
+    return (1.0 - sp) + sp * sw;
+}
+
+vec4 apply_color_op(vec4 c, int kind, int has_mask, float mask_val,
+                    float p0, float p1, float p2, float p3, float p4) {
+    float r = c.x;
+    float g = c.y;
+    float b = c.z;
+    float a = c.w;
+
+    if (kind == 0) {
+        float mw = pf_protect_mask(r, g, b, has_mask, mask_val, p4);
+        float lum = pf_luma(r, g, b);
+        float even_k = pf_clamp(p3, 0.0, 1.0) * mw * 0.35;
+        float er = r + (pf_clamp(lum * 1.12, 0.0, 1.0) - r) * even_k;
+        float eg = g + (pf_clamp(lum * 0.96, 0.0, 1.0) - g) * even_k;
+        float eb = b + (pf_clamp(lum * 0.84, 0.0, 1.0) - b) * even_k;
+        float h = p0 * mw * 0.16;
+        float w = p1 * mw * 0.14;
+        float sat = 1.0 + p2 * mw * 0.55;
+        float r1 = er + w * 0.85 + h * 0.50;
+        float g1 = eg + w * 0.10 - h * 0.45;
+        float b1 = eb - w * 0.75 + h * 0.15;
+        float l1 = pf_luma(r1, g1, b1);
+        return vec4(
+            pf_clamp(l1 + (r1 - l1) * sat, 0.0, 1.0),
+            pf_clamp(l1 + (g1 - l1) * sat, 0.0, 1.0),
+            pf_clamp(l1 + (b1 - l1) * sat, 0.0, 1.0),
+            a);
+    } else if (kind == 1) {
+        float mw = pf_protect_mask(r, g, b, has_mask, mask_val, p2);
+        float s = pf_clamp(p0, 0.0, 1.0) * mw;
+        float dy = pf_clamp(p1, 0.0, 1.0) * mw;
+        float lum = pf_luma(r, g, b);
+        float lift = s * 0.22 * (1.0 - pf_clamp(lum, 0.0, 1.0)) *
+                     (0.35 + 0.65 * pf_smoothstep(0.04, 0.25, lum));
+        float y_ex = max(0.0, 0.5 * (r + g) - b);
+        float de_y = dy * 0.28 * y_ex;
+        return vec4(
+            pf_clamp(r + lift * 0.96 - de_y * 0.25, 0.0, 1.0),
+            pf_clamp(g + lift * 0.98 - de_y * 0.15, 0.0, 1.0),
+            pf_clamp(b + lift * 1.08 + de_y * 0.75, 0.0, 1.0),
+            a);
+    } else if (kind == 2) {
+        float mw = pf_protect_mask(r, g, b, has_mask, mask_val, p2);
+        float lc = pf_clamp(pf_luma(r, g, b), 0.0, 1.0);
+        float mid = 4.0 * lc * (1.0 - lc);
+        float s = pf_clamp(p0, 0.0, 1.0) * mw * (0.55 + 0.45 * mid) *
+                  (1.0 + 0.35 * pf_clamp(p1, 0.0, 1.0));
+        return vec4(
+            pf_clamp(r + s * 0.12 * (1.0 - r * 0.5), 0.0, 1.0),
+            pf_clamp(g - s * 0.025 * g, 0.0, 1.0),
+            pf_clamp(b + s * 0.030 * (1.0 - b * 0.5), 0.0, 1.0),
+            a);
+    } else if (kind == 3) {
+        float mw = pf_protect_mask(r, g, b, has_mask, mask_val, p3);
+        float lum = pf_clamp(pf_luma(r, g, b), 0.0, 1.0);
+        float s = pf_clamp(p0, -1.0, 1.0) * mw;
+        float sh = pf_clamp(p1, 0.0, 1.0) * mw;
+        float hp = pf_clamp(p2, 0.0, 1.0);
+        float hl_damp = 1.0 - hp * pf_smoothstep(0.55, 0.98, lum);
+        float sh_boost = sh * 0.24 * (1.0 - lum) * (1.0 - lum);
+        float ev_gain = (s >= 0.0) ? (1.0 + s * 0.55 * hl_damp) : (1.0 / (1.0 - s * 0.65));
+        return vec4(
+            pf_clamp(r * ev_gain + sh_boost, 0.0, 1.0),
+            pf_clamp(g * ev_gain + sh_boost, 0.0, 1.0),
+            pf_clamp(b * ev_gain + sh_boost, 0.0, 1.0),
+            a);
+    }
+    return c;
+}
+
+void main() {
+    int lx = int(gl_GlobalInvocationID.x);
+    int ly = int(gl_GlobalInvocationID.y);
+    if (lx >= pc.roi_w || ly >= pc.roi_h) return;
+    int x = pc.roi_x + lx;
+    int y = pc.roi_y + ly;
+    int idx = y * pc.width + x;
+
+    vec4 c = src[idx];
+    float mask_val = (pc.has_mask != 0) ? mask_buf[idx].x : 0.0;
+    for (int i = 0; i < pc.num_ops; ++i) {
+        vec4 op0 = ops[2 * i];
+        vec4 op1 = ops[2 * i + 1];
+        int kind = int(op0.x + 0.5);
+        c = apply_color_op(
+            c, kind, pc.has_mask, mask_val, op0.y, op0.z, op0.w, op1.x, op1.y);
+    }
+    out_img[idx] = c;
+}

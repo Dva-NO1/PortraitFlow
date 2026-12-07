@@ -179,6 +179,15 @@ PhaseTimingStats median_phases(const std::vector<ExecutionStats>& runs) {
     return out;
 }
 
+const char* primary_param_key(EffectKind kind) {
+    switch (kind) {
+        case EffectKind::SkinTone: return "warmth";
+        case EffectKind::FacialFeature: return "eye_enlarge";
+        case EffectKind::BodySlim: return "waist_slim";
+        default: return "strength";
+    }
+}
+
 TierResult benchmark_tier(ComputeBackend& backend,
                           const ImagePtr& base_source,
                           const std::string& tier_label,
@@ -196,7 +205,7 @@ TierResult benchmark_tier(ComputeBackend& backend,
         backend.clear_pool();
         backend.reset_stats();
 
-        const auto specs = make_p15_effect_specs(3);
+        const auto specs = make_p2_effect_specs(3);
         // Clone source so cold run genuinely begins from HostOnly with no prior device buffer.
         ImagePtr cold_src = base_source->clone();
         auto pipe = build_portrait_pipeline(cold_src, specs, true, 4.0f);
@@ -289,15 +298,16 @@ TierResult benchmark_tier(ComputeBackend& backend,
             }
         }
 
-        // 4. Incremental tweak of last node (Hydration.strength).
-        const NodeId last_effect = pipe.effect_ids.back();
+        // 4. Incremental tweak of last executing node (Color op SkinTone.warmth).
+        const NodeId last_effect = pipe.effect_ids[1];
+        const char* last_key = primary_param_key(specs[1].kind);
         std::vector<double> inc_samples;
         std::vector<ExecutionStats> inc_runs;
         inc_samples.reserve(static_cast<size_t>(steady_iters));
         inc_runs.reserve(static_cast<size_t>(steady_iters));
         for (int32_t k = 0; k < steady_iters; ++k) {
-            const float val = (k % 2 == 0) ? 0.55f : 0.45f;
-            pipe.graph.set_param(last_effect, "strength", val);
+            const float val = (k % 2 == 0) ? 0.25f : 0.10f;
+            pipe.graph.set_param(last_effect, last_key, val);
             ExecutionStats st;
             pipe.graph.execute(pipe.output_id, pipe.output_port, backend, host_pool, opts, &st);
             inc_samples.push_back(st.total_ms);
@@ -317,8 +327,8 @@ TierResult benchmark_tier(ComputeBackend& backend,
             dev_inc_samples.reserve(static_cast<size_t>(steady_iters));
             dev_inc_runs.reserve(static_cast<size_t>(steady_iters));
             for (int32_t k = 0; k < steady_iters; ++k) {
-                const float val = (k % 2 == 0) ? 0.62f : 0.48f;
-                pipe.graph.set_param(last_effect, "strength", val);
+                const float val = (k % 2 == 0) ? 0.30f : 0.14f;
+                pipe.graph.set_param(last_effect, last_key, val);
                 ExecutionStats st;
                 pipe.graph.execute(pipe.output_id, pipe.output_port, backend, host_pool, dev_inc_opts, &st);
                 dev_inc_samples.push_back(st.total_ms);
@@ -382,7 +392,7 @@ std::vector<ScalingRow> benchmark_scaling_curve(ComputeBackend& backend,
     const bool is_cpu = (backend.type() == BackendType::CPU);
 
     auto measure_pipeline = [&](size_t count, bool shared) -> double {
-        const auto specs = make_p15_effect_specs(count);
+        const auto specs = make_p2_effect_specs(count);
         auto pipe = build_portrait_pipeline(src_ready, specs, shared, 4.0f);
 
         int32_t run_iters = iters;
@@ -485,7 +495,8 @@ std::vector<IncrementalRow> benchmark_incremental(ComputeBackend& backend,
     full_opts.force_full_recompute = true;
 
     for (size_t count : {static_cast<size_t>(3), static_cast<size_t>(15)}) {
-        auto pipe = build_portrait_pipeline(src_ready, make_p15_effect_specs(count), true, 4.0f);
+        const auto specs = make_p2_effect_specs(count);
+        auto pipe = build_portrait_pipeline(src_ready, specs, true, 4.0f);
 
         // Warm-up cold pass.
         pipe.graph.execute(pipe.output_id, pipe.output_port, backend, host_pool, inc_opts, nullptr);
@@ -506,21 +517,28 @@ std::vector<IncrementalRow> benchmark_incremental(ComputeBackend& backend,
             float val_a;
             float val_b;
         };
-        const std::vector<ScenarioSpec> scenarios = {
-            {"Last node (Hydration)", count - 1, 0.55f, 0.45f},
-            {"Middle node (TextureEnhance)", count / 2, 0.50f, 0.40f},
-            {"First effect (SkinSmoothing)", 0, 0.70f, 0.60f},
-        };
+        const std::vector<ScenarioSpec> scenarios = (count == 3)
+            ? std::vector<ScenarioSpec>{
+                  {"Last Color (SkinTone)", 1, 0.25f, 0.10f},
+                  {"Middle Texture (SkinSmoothing)", 0, 0.65f, 0.50f},
+                  {"First Geometry (FaceSlim)", 2, 0.45f, 0.30f},
+              }
+            : std::vector<ScenarioSpec>{
+                  {"Last Color (Brightening_2)", 13, 0.28f, 0.14f},
+                  {"Middle Texture (Hydration)", 5, 0.50f, 0.38f},
+                  {"First Geometry (FaceSlim)", 2, 0.45f, 0.30f},
+              };
 
         for (const auto& sc : scenarios) {
             const NodeId target_id = pipe.effect_ids[sc.effect_index];
+            const char* param_key = primary_param_key(specs[sc.effect_index].kind);
             std::vector<double> inc_samples;
             inc_samples.reserve(static_cast<size_t>(iters));
             uint32_t exec_nodes = 0;
             uint32_t total_nodes = 0;
 
             for (int32_t k = 0; k < iters; ++k) {
-                pipe.graph.set_param(target_id, "strength", (k % 2 == 0) ? sc.val_a : sc.val_b);
+                pipe.graph.set_param(target_id, param_key, (k % 2 == 0) ? sc.val_a : sc.val_b);
                 ExecutionStats st;
                 pipe.graph.execute(pipe.output_id, pipe.output_port, backend, host_pool, inc_opts, &st);
                 inc_samples.push_back(st.total_ms);
@@ -568,7 +586,7 @@ PoolResidencyRow benchmark_pool_and_residency(ComputeBackend& backend,
     // 1. Multi-iteration workload (5 passes on 5-effect shared graph) to exercise buffer pool reuse.
     {
         ImagePtr src = preview_src->clone();
-        auto pipe = build_portrait_pipeline(src, make_p15_effect_specs(5), true, 4.0f);
+        auto pipe = build_portrait_pipeline(src, make_p2_effect_specs(5), true, 4.0f);
 
         ExecuteOptions opts;
         opts.tile_size = tile_size;
@@ -594,7 +612,7 @@ PoolResidencyRow benchmark_pool_and_residency(ComputeBackend& backend,
     // 2. Single-pass 5-effect residency probe (fresh source clone -> exact H2D & D2H transfer counts).
     {
         ImagePtr src = preview_src->clone();
-        auto pipe = build_portrait_pipeline(src, make_p15_effect_specs(5), true, 4.0f);
+        auto pipe = build_portrait_pipeline(src, make_p2_effect_specs(5), true, 4.0f);
 
         // 2a. With final host readback (ensure_host_output = true): expects H2D=1, D2H=1 on GPU.
         backend.reset_stats();
@@ -621,6 +639,102 @@ PoolResidencyRow benchmark_pool_and_residency(ComputeBackend& backend,
     host_pool.clear();
     backend.clear_pool();
     return row;
+}
+
+struct FusionRow {
+    std::string backend_name;
+    std::string workload;
+    uint32_t fused_passes = 0;
+    uint32_t nodes_fused = 0;
+    double unfused_ms = 0.0;
+    double fused_ms = 0.0;
+    double speedup = 1.0;
+    double saved_pct = 0.0;
+};
+
+std::vector<FusionRow> benchmark_fusion(ComputeBackend& backend,
+                                        const ImagePtr& preview_src,
+                                        int32_t tile_size,
+                                        int32_t iters) {
+    std::vector<FusionRow> rows;
+    HostBufferPool host_pool;
+    backend.clear_pool();
+
+    ImagePtr src_ready = preview_src->clone();
+    backend.ensure_device(*src_ready);
+    backend.synchronize();
+
+    const auto all10 = make_p2_effect_specs(10);
+    std::vector<EffectSpec> pix_chain = {
+        all10[3], all10[5], all10[3], all10[5],
+        all10[1], all10[4], all10[8], all10[6],
+    };
+    pix_chain[2].name = "TextureEnhance_2";
+    pix_chain[3].name = "Hydration_2";
+
+    struct WorkloadDef {
+        std::string name;
+        std::vector<EffectSpec> specs;
+    };
+    const std::vector<WorkloadDef> workloads = {
+        {"8-Op Fusible Chain (Freq+Color)", pix_chain},
+        {"10-Op Diverse P2 Pipeline", all10},
+    };
+
+    const bool has_gpu_modes = (backend.type() != BackendType::CPU);
+    const std::vector<std::pair<bool, std::string>> readback_modes =
+        has_gpu_modes
+            ? std::vector<std::pair<bool, std::string>>{{true, " (w/ D2H)"}, {false, " (GPU-Resident)"}}
+            : std::vector<std::pair<bool, std::string>>{{true, ""}};
+
+    for (const auto& mode : readback_modes) {
+        for (const auto& wl : workloads) {
+            auto run_mode = [&](bool enable_fusion, uint32_t& out_passes, uint32_t& out_nodes) -> double {
+                auto pipe = build_portrait_pipeline(src_ready, wl.specs, true, 4.0f, false);
+                ExecuteOptions opts;
+                opts.tile_size = tile_size;
+                opts.resolution_scale = 1.0f;
+                opts.ensure_host_output = mode.first;
+                opts.force_full_recompute = true;
+                opts.enable_fusion = enable_fusion;
+
+                ExecutionStats warm_st;
+                pipe.graph.execute(pipe.output_id, pipe.output_port, backend, host_pool, opts, &warm_st);
+                out_passes = warm_st.fused_passes;
+                out_nodes = warm_st.nodes_fused;
+
+                std::vector<double> samples;
+                samples.reserve(static_cast<size_t>(iters));
+                for (int32_t k = 0; k < iters; ++k) {
+                    ExecutionStats st;
+                    pipe.graph.execute(pipe.output_id, pipe.output_port, backend, host_pool, opts, &st);
+                    samples.push_back(st.total_ms);
+                }
+                return median_value(samples);
+            };
+
+            uint32_t u_passes = 0, u_nodes = 0;
+            uint32_t f_passes = 0, f_nodes = 0;
+            const double unfused_ms = run_mode(false, u_passes, u_nodes);
+            const double fused_ms = run_mode(true, f_passes, f_nodes);
+
+            FusionRow row;
+            row.backend_name = backend.name() + mode.second;
+            row.workload = wl.name;
+            row.fused_passes = f_passes;
+            row.nodes_fused = f_nodes;
+            row.unfused_ms = unfused_ms;
+            row.fused_ms = fused_ms;
+            row.speedup = (fused_ms > 1e-6) ? (unfused_ms / fused_ms) : 1.0;
+            row.saved_pct = (unfused_ms > 1e-6) ? ((1.0 - fused_ms / unfused_ms) * 100.0) : 0.0;
+            rows.push_back(row);
+        }
+    }
+
+    src_ready.reset();
+    host_pool.clear();
+    backend.clear_pool();
+    return rows;
 }
 
 }  // namespace
@@ -753,6 +867,13 @@ int main(int argc, char** argv) {
         pool_results.push_back(benchmark_pool_and_residency(*backend, preview_src, cfg.tile_size));
     }
 
+    // === Table 6: P1.5 Operator Fusion Benchmark ===
+    std::vector<FusionRow> fusion_results;
+    for (ComputeBackend* backend : active_backends) {
+        auto frows = benchmark_fusion(*backend, preview_src, cfg.tile_size, cfg.iters);
+        fusion_results.insert(fusion_results.end(), frows.begin(), frows.end());
+    }
+
     // === Format Markdown Report ===
     const double preview_mp = (static_cast<double>(cfg.preview_w) * static_cast<double>(cfg.preview_h)) / 1e6;
     const double full_mp = (static_cast<double>(cfg.full_w) * static_cast<double>(cfg.full_h)) / 1e6;
@@ -763,9 +884,11 @@ int main(int argc, char** argv) {
        << "> - All measurements use a **programmatically generated synthetic portrait image** "
        << "(`generate_synthetic_portrait`), intended solely for algorithmic correctness, tiling, and performance "
        << "benchmarking — **NOT photographic visual-quality sign-off**.\n"
-       << "> - Multi-effect scaling runs (**5 / 9 / 15 effects**) reuse parameterized instances of the **3 P1.5 "
-       << "operators** (`SkinSmoothing`, `TextureEnhance`, `Hydration`) to simulate architectural scalability — "
-       << "**NOT 15 distinct retouching algorithms** (remaining P2 effects are not yet migrated).\n"
+       << "> - Multi-effect scaling (**0 / 1 / 2 / 3 / 5 / 9 / 15 effects**) uses `make_p2_effect_specs`, "
+       << "combining up to **10 distinct implemented operators** across Texture (`SkinSmoothing`, "
+       << "`TextureEnhance`, `Hydration`), Color (`SkinTone`, `Whitening`, `Rosiness`, `Brightening`), "
+       << "and Geometry (`FaceSlim`, `FacialFeature`, `BodySlim`). The **15-effect** tier adds 5 "
+       << "parameterized extra passes across existing operators to exercise large-graph scaling.\n"
        << "> - Fixed one-time setup (synthetic image generation, preview resize) and steady-state source GPU upload "
        << "are separated from graph compute so independent vs. shared paths are compared without double-counting "
        << "fixed preparation costs.\n\n";
@@ -795,7 +918,7 @@ int main(int argc, char** argv) {
        << "| One-Time Prep (excluded from compute) | Generate full synthetic: " << fmt_ms(gen_full_ms)
        << " ms; Resize preview: " << fmt_ms(resize_preview_ms) << " ms |\n\n";
 
-    md << "## Table 1 — Cold vs Warm Cache & Resolution Tiers (3-Effect Shared Pipeline)\n\n"
+    md << "## Table 1 — Cold vs Warm Cache & Resolution Tiers (3-Effect Diverse Pipeline: Texture + Color + Geometry)\n\n"
        << "| Backend | Tier | Cold First Run (ms) | Warm Cache Hit (ms) | Steady Full w/ D2H (ms) | "
        << "Steady GPU-Only (ms) | Incremental w/ D2H (ms) | Incremental GPU-Only (ms) | Steady D2H |\n"
        << "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n";
@@ -839,8 +962,9 @@ int main(int argc, char** argv) {
     md << "## Table 2 — Effect Scaling Curve & Shared Frequency-Basis Savings (Preview " << cfg.preview_w << "x"
        << cfg.preview_h << ")\n\n";
     md << "*Note: Marginal (ms/eff) = `(T(N) - T(N_prev)) / (N - N_prev)`. Source image is pre-uploaded once before "
-       << "timing so fixed setup/upload is not double-counted. 5/9/15 runs repeat parameterized P1.5 operators for "
-       << "architectural scalability simulation.*\n\n";
+       << "timing so fixed setup/upload is not double-counted. Counts `0..9` use strictly distinct P2 operators "
+       << "(shared mode reuses one `FrequencySplit`/`FrequencyMerge` across all Texture operators); count `15` adds 5 "
+       << "parameterized extra passes.*\n\n";
 
     for (const auto& bs : scaling_results) {
         md << "### " << bs.backend_name << "\n\n"
@@ -885,7 +1009,7 @@ int main(int argc, char** argv) {
     }
     md << "\n";
 
-    md << "## Table 5 — P0 Critical Path Segmented Breakdown (3-Effect Shared Pipeline)\n\n"
+    md << "## Table 5 — P0 Critical Path Segmented Breakdown (3-Effect Diverse P2 Pipeline)\n\n"
        << "*Split into wall-clock phases (`Total = H2D + Compute + Composite + Sync Wait + D2H + Graph Overhead`); "
        << "`GPU Kernel HW` reports hardware device kernel time measured via GPU device profiling "
        << "(OpenCL `clGetEventProfilingInfo` / Vulkan `VkQueryPool` timestamps).*\n\n"
@@ -897,6 +1021,18 @@ int main(int argc, char** argv) {
            << fmt_ms(p.phases.composite_ms) << " | " << fmt_ms(p.phases.sync_wait_ms) << " | "
            << fmt_ms(p.phases.d2h_ms) << " | " << fmt_ms(p.phases.graph_overhead_ms) << " | "
            << (p.phases.has_gpu_kernel_timing ? fmt_ms(p.phases.gpu_kernel_ms) : "—") << " |\n";
+    }
+    md << "\n";
+
+    md << "## Table 6 — P1.5 Operator Fusion Speedup (Preview " << cfg.preview_w << "x" << cfg.preview_h << ")\n\n"
+       << "*Compares default fine-grained execution (`enable_fusion=false`) against contiguous kernel fusion "
+       << "(`enable_fusion=true`, collapsing fusible Frequency+Merge chains and Color chains into single passes).*\n\n"
+       << "| Backend | Workload | Fused Passes / Nodes | Unfused (ms) | Fused (ms) | Speedup (x) | Saved (%) |\n"
+       << "| --- | --- | ---: | ---: | ---: | ---: | ---: |\n";
+    for (const auto& f : fusion_results) {
+        md << "| " << f.backend_name << " | " << f.workload << " | " << f.fused_passes << " / " << f.nodes_fused
+           << " | " << fmt_ms(f.unfused_ms) << " | " << fmt_ms(f.fused_ms) << " | " << fmt_num(f.speedup, 2)
+           << "x | " << fmt_num(f.saved_pct, 1) << "% |\n";
     }
     md << "\n";
 

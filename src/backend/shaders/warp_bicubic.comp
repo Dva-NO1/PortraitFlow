@@ -1,0 +1,101 @@
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer SrcBuf { vec4 src[]; };
+layout(std430, set = 0, binding = 1) writeonly buffer OutBuf { vec4 out_img[]; };
+layout(std430, set = 0, binding = 2) readonly buffer CtrlBuf { vec4 ctrl[]; };
+
+layout(push_constant) uniform PC {
+    int width;
+    int height;
+    int roi_x;
+    int roi_y;
+    int roi_w;
+    int roi_h;
+    int num_pts;
+} pc;
+
+int pf_clampi(int x, int lo, int hi) {
+    return x < lo ? lo : (x > hi ? hi : x);
+}
+
+void main() {
+    int lx = int(gl_GlobalInvocationID.x);
+    int ly = int(gl_GlobalInvocationID.y);
+    if (lx >= pc.roi_w || ly >= pc.roi_h) return;
+    int x = pc.roi_x + lx;
+    int y = pc.roi_y + ly;
+    int out_idx = y * pc.width + x;
+
+    if (pc.num_pts <= 0) {
+        out_img[out_idx] = src[out_idx];
+        return;
+    }
+
+    float fw = float(pc.width);
+    float fh = float(max(1, pc.height));
+    float aspect = fw / fh;
+    float u = (float(x) + 0.5) / fw;
+    float v = (float(y) + 0.5) / fh;
+    float du = 0.0;
+    float dv = 0.0;
+
+    for (int i = 0; i < pc.num_pts; ++i) {
+        vec4 c0 = ctrl[2 * i];
+        vec4 c1 = ctrl[2 * i + 1];
+        float radius = c1.x;
+        float weight = c1.y;
+        if (radius > 1e-6) {
+            float dx = (u - c0.z) * aspect;
+            float dy = v - c0.w;
+            float d = sqrt(dx * dx + dy * dy);
+            if (d < radius) {
+                float rn = d / radius;
+                float t = 1.0 - rn;
+                float w = t * t * t * t * (4.0 * rn + 1.0) * weight;
+                du += w * (c0.x - c0.z);
+                dv += w * (c0.y - c0.w);
+            }
+        }
+    }
+
+    float sx = (u + du) * fw - 0.5;
+    float sy = (v + dv) * fh - 0.5;
+    float fx = floor(sx);
+    float fy = floor(sy);
+    float tx = sx - fx;
+    float ty = sy - fy;
+    int ix = int(fx);
+    int iy = int(fy);
+
+    float tx2 = tx * tx;
+    float tx3 = tx2 * tx;
+    float wx[4];
+    wx[0] = -0.5 * tx + tx2 - 0.5 * tx3;
+    wx[1] = 1.0 - 2.5 * tx2 + 1.5 * tx3;
+    wx[2] = 0.5 * tx + 2.0 * tx2 - 1.5 * tx3;
+    wx[3] = -0.5 * tx2 + 0.5 * tx3;
+
+    float ty2 = ty * ty;
+    float ty3 = ty2 * ty;
+    float wy[4];
+    wy[0] = -0.5 * ty + ty2 - 0.5 * ty3;
+    wy[1] = 1.0 - 2.5 * ty2 + 1.5 * ty3;
+    wy[2] = 0.5 * ty + 2.0 * ty2 - 1.5 * ty3;
+    wy[3] = -0.5 * ty2 + 0.5 * ty3;
+
+    vec4 acc = vec4(0.0);
+    for (int ky = 0; ky < 4; ++ky) {
+        int py = pf_clampi(iy + ky - 1, 0, pc.height - 1);
+        int row_off = py * pc.width;
+        vec4 row_acc = vec4(0.0);
+        for (int kx = 0; kx < 4; ++kx) {
+            int px = pf_clampi(ix + kx - 1, 0, pc.width - 1);
+            row_acc += src[row_off + px] * wx[kx];
+        }
+        acc += row_acc * wy[ky];
+    }
+
+    out_img[out_idx] = clamp(acc, vec4(0.0), vec4(1.0));
+}

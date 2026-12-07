@@ -34,6 +34,13 @@ void test_vulkan_backend_and_three_way_parity();
 void test_session_preview_and_export_consistency();
 void test_opencl_cpu_numerical_parity();
 
+// tests/test_p2_full_pipeline.cpp
+void test_p2_color_ops_and_masks();
+void test_p2_geometry_warp_tiling_and_backends();
+void test_p2_operator_fusion_parity();
+void test_p2_image_io_and_raw_dng();
+void test_p2_cnn_face_detection_and_end_to_end();
+
 }  // namespace portraitflow_tests
 
 int main() {
@@ -84,6 +91,17 @@ int main() {
          &portraitflow_tests::test_session_preview_and_export_consistency},
         {"operators_backends/opencl_cpu_numerical_parity",
          &portraitflow_tests::test_opencl_cpu_numerical_parity},
+
+        {"p2_full/color_ops_and_masks",
+         &portraitflow_tests::test_p2_color_ops_and_masks},
+        {"p2_full/geometry_warp_tiling_and_backends",
+         &portraitflow_tests::test_p2_geometry_warp_tiling_and_backends},
+        {"p2_full/operator_fusion_parity",
+         &portraitflow_tests::test_p2_operator_fusion_parity},
+        {"p2_full/image_io_and_raw_dng",
+         &portraitflow_tests::test_p2_image_io_and_raw_dng},
+        {"p2_full/cnn_face_detection_and_end_to_end",
+         &portraitflow_tests::test_p2_cnn_face_detection_and_end_to_end},
     };
 
     std::cout << "=== PortraitFlow Unit Test Suite (" << tests.size() << " tests) ===\n";

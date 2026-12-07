@@ -48,3 +48,24 @@
      - 同一算子内所有互不重叠的 `Tile` 共享同一套 `VkDescriptorSet` 与 `VkPipeline` 绑定，仅在跨算子/跨 Pass 边界插入一次 `SHADER_WRITE -> SHADER_READ | SHADER_WRITE` 屏障。
    - **实测效果**：1920x1280 预览 D2H 从 `181 ms` 降至 `8.3 ms`（约 **21.8x**），1920x1280 GPU 驻留全量算力达到 `3.13 ms`（增量末节点 `1.17 ms`）。
 
+
+---
+
+## Stage P2 决策（2026-12-07）
+
+1. **轻量纯 C++ CNN 人脸检测选型（`ShiqiYu/libfacedetection` vs 完整 OpenCV）**
+   - **背景**：P2 阶段需提供真实可运行的人脸关键点检测（`FaceAnalysisNode`），同时工程必须保持对好友环境友好、无需预装庞大系统级 SDK。
+   - **决策**：通过 CMake `FetchContent` 自动拉取并静态编译纯 C++17 零外部依赖的 `ShiqiYu/libfacedetection`（`master`，启用 AVX2 SIMD 加速，以 `SOURCE_SUBDIR cmake_disabled` 绕过其旧版 `cmake_minimum_required(2.8.12)` 与 CMake 4.0 兼容性冲突并自动生成 `facedetection_export.h`），内置预训练 CNN 权重直接输出人脸框与 5 个面部特征点（双眼、鼻尖、左右嘴角），再由引擎几何拟合扩展出下颌线轮廓、面部椭圆蒙版、苹果肌红润蒙版与肤色选区蒙版；同时保留显式 `landmarks` / `mask` 输入端口与合成关键点生成器。
+   - **权衡说明**：未强行拉取体积庞大且需额外权重文件管理的完整 OpenCV；若未来宿主软件有更细粒度（如 68/106 点或头发分割网络），可直接经 `"landmarks"` / `"skin_mask"` / `"cheek_mask"` 端口无缝替换，无需改动下游几何/色彩算子。
+
+2. **静态 `LibRaw` 集成与 RAW/DNG 测试路径**
+   - **背景**：需要真实 RAW 显影能力且不依赖系统预装 DLL 或本机私有路径。
+   - **决策**：通过 `FetchContent` 拉取 `LibRaw 0.22.3` 静态构建（过滤 Upstream 未编入 `Makefile.am` 的占位文件 `postprocessing_ph.cpp` 与 `preprocessing_ph.cpp` 并启用 `_USE_MATH_DEFINES` 兼容严格 C++17 MinGW UCRT），配合 `libtiff 4.7.1` 与单头 `stb_image`/`stb_image_write` 统一接入 `load_image_file` / `save_image_file`；并提供 `write_synthetic_bayer_dng` 写出合规 16-bit RGGB Bayer DNG 用于端到端 CI 验证。
+
+3. **通用控制点位移场 + Catmull-Rom 双三次几何形变内核**
+   - **决策**：`FaceSlim`、`FacialFeature`（大眼/瘦鼻/微笑）、`BodySlim` 共用一套基于 Wendland C2 紧支径向基反推采样 + 16 邻域 Catmull-Rom 双三次插值的 GPU/CPU 统一形变内核，控制点通过 64x1 RGBA32F `"landmarks"` 纹理端口在图内传递以保持 `Node`/`ComputeGraph` 无特例统一缓存语义。
+
+4. **色彩蒙版严格选区语义与算子融合默认策略**
+   - **决策**：
+     - 当色彩算子绑定了显式 `"mask"` 端口时，选区外（`mask == 0`）严格保持零修改，内部由 `skin_protect` 调节对非肤色区域的保护；auto preset 下 `Brightening` 默认不绑定 `skin_mask` 以保留全画幅阴影提亮能力，同时保留 `"mask"` 端口供外部区域精调；
+     - `ExecuteOptions::enable_fusion` 默认保持 `false` 以保留交互滑块级细粒度增量缓存命中（逐节点精确失效），在批量/多效果非交互场景可通过 `enable_fusion = true` 自动将连续无蒙版频率算子（含可选 `FrequencyMerge`）和连续色彩算子分别融合为单 Kernel Dispatch。

@@ -9,6 +9,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.1] - 2026-12-07
+
+### Added
+- **VRAM Budget Discovery & Pressure-Aware Intermediate Recycling** (`include/portraitflow/backend.hpp`, `src/backend/vulkan_backend.cpp`, `src/backend/opencl_backend.cpp`, `src/graph/graph.cpp`, `src/graph/hybrid_executor.cpp`):
+  - Added `ComputeBackend::device_memory_budget_bytes()` reporting dedicated VRAM budget on Vulkan (`DEVICE_LOCAL` heap) and OpenCL (`CL_DEVICE_GLOBAL_MEM_SIZE`), returning `0` on CPU.
+  - Added reference-counted (`remaining_uses`) transient intermediate cache recycling in `ComputeGraph::execute` (triggering only when live GPU allocations exceed 55% of VRAM budget, leaving interactive `<= 4K` caching untouched) and VRAM-pressure stage-buffer ping-pong aliasing in `HybridExecutor` (activating above 45% of VRAM budget), while dropping oversized (`>= 64 MB`) `FaceAnalysisNode` GPU mask handles after consumption without disturbing host mask caches.
+- **Automated Regression Test, CI Workflow & Repo Hygiene**:
+  - Added `memory_pool/vram_budget_and_multistage_reuse` in `tests/test_memory_pool.cpp` (registered in `tests/test_main.cpp`, bringing `PortraitFlowUnitTests` to `33/33`), verifying VRAM budget reporting, 10-operator + `FaceAnalysis` GPU/HYBRID pool reuse, clean teardown (`in_use_buffers == 0`), and numerical parity (`max_abs < 1e-3`, `rmse < 1e-4`).
+  - Added `.github/workflows/ci.yml` (Ubuntu GCC + Windows MSVC automated build, C11 header isolation check, CTest, pure install-prefix verification, and standalone `examples/minimal-host` + `examples/hybrid-host` consumer builds) and `.gitattributes` for consistent LF/binary line endings.
+  - Added measured before/after optimization report [`docs/v1.1.1-optimization-report.md`](docs/v1.1.1-optimization-report.md).
+
+### Changed
+- **CPU Hot-Kernel Optimizations** (`src/backend/cpu_backend.cpp`):
+  - Optimized `frequency_split` (symmetric Gaussian tap pair-folding, branchless interior X pass, precomputed vertical row pointer table), `skin_smoothing` (precomputed spatial weight table, 2049-entry linearly-interpolated range Gaussian LUT, early skip when `alpha <= 1e-6f`, branchless interior X loop), and `warp_bicubic` (per-tile control-point bounding-box culling, squared-distance rejection before `std::sqrt`, exact direct copy on zero displacement, branchless interior 4x4 Catmull-Rom loop).
+  - Delivered **1.20x–1.29x** faster CPU execution across `512x512` through `7008x4672` with `< 1e-4` RMSE parity preserved, and lifted 33MP OpenCL `HYBRID` texture throughput from `101.55 ms` to **`87.37 ms`** (**1.17x** faster than single OpenCL GPU).
+- **Pure SDK Install Packaging** (`CMakeLists.txt`):
+  - Replaced upstream `lcms2` CMake subproject build with `FetchContent ... SOURCE_SUBDIR cmake_disabled` and a private `portraitflow_lcms2 STATIC` library target so `cmake --install` installs **zero** third-party `lcms2` headers, static archives, or `pkg-config` files into the host prefix.
+- **Version & Benchmark Report Metadata** (`CMakeLists.txt`, `include/portraitflow/export.h`, `include/portraitflow/session_io.hpp`, `src/session/session_io.cpp`, `bench/benchmark_main.cpp`):
+  - Bumped project version to `1.1.1` (`PORTRAITFLOW_VERSION_PATCH=1`, `PORTRAITFLOW_VERSION_STRING="1.1.1"`) while preserving `PORTRAITFLOW_ABI_VERSION=1U`, `SOVERSION 1`, and `SameMajorVersion` CMake compatibility (`find_package(PortraitFlow 1.0)` and `1.1`).
+  - Switched `SessionDocumentMetadata::engine_version` default/fallback from stale `"0.1.0"` to `PORTRAITFLOW_VERSION_STRING` (asserted in `p3_pipeline/json_session_roundtrip`) and used `PORTRAITFLOW_VERSION_STRING` in `--hybrid-benchmark` report headers.
+
+### Fixed
+- **33MP (`7008x4672`) Unfused 10-Operator Vulkan `VK_ERROR_OUT_OF_DEVICE_MEMORY`**:
+  - Eliminated out-of-VRAM failures on 8 GB GPUs across Warm and Cold `GPU` / `HYBRID (default)` / `HYBRID (forced)` paths (`618.02 ms` / `607.80 ms` / `680.83 ms` warm, `729.56 ms` / `721.30 ms` / `815.36 ms` cold on RTX 5060 Laptop 7899 MB), hardened Vulkan intra-batch compute barriers (`VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT`) for safe buffer aliasing, and added `clear_free()` retry + `HOST_VISIBLE | HOST_COHERENT` OOM fallback in `VulkanPoolState` (and `clear_free()` retry in `OpenCLPoolState`).
+  - As a direct benefit of eliminating WDDM VRAM oversubscription paging, 33MP unfused 10-operator OpenCL GPU latency dropped from `1024.54 ms` to **`579.67 ms`** (**1.77x faster**) and OpenCL HYBRID default dropped from `1204.53 ms` to **`570.63 ms`** (**2.11x faster**).
+- **`HybridCostModel` Non-Spatial Node Timing Pollution** (`src/graph/hybrid_executor.cpp`):
+  - Excluded CPU-bound non-spatial nodes (`FaceAnalysisNode` / `SourceNode`) from spatial `pure_compute_ms` and preferred hardware `gpu_kernel_ms` during `observe_single_execution` EMA updates, fixing false-positive hybrid launches on small `FaceAnalysis` graphs (e.g., `512x512 Full Portrait Preset` now accurately predicts `-1.574 ms` benefit and cleanly falls back to single GPU).
+
 ## [1.1.0] - 2026-12-07
 
 ### Added

@@ -1,0 +1,99 @@
+name: PortraitFlow CI
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-and-test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Ubuntu GCC (Shared + Static + Install)
+            os: ubuntu-latest
+            generator: Ninja
+            cxx_flags: ""
+          - name: Windows MSVC (Shared + Static + Install)
+            os: windows-latest
+            generator: Ninja
+            cxx_flags: ""
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Ninja (Ubuntu)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+
+      - name: Setup MSVC Developer Environment (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Verify pure C11 header isolation (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          gcc -std=c11 -Wall -Wextra -Wpedantic -Werror -fsyntax-only -Iinclude -x c include/portraitflow/c_api.h
+          g++ -std=c++17 -Wall -Wextra -Wpedantic -Werror -fsyntax-only -Iinclude -x c++ include/portraitflow/embed.hpp
+
+      - name: Configure PortraitFlow
+        run: >
+          cmake -S . -B build -G ${{ matrix.generator }}
+          -DCMAKE_BUILD_TYPE=Release
+          -DPORTRAITFLOW_BUILD_SHARED=ON
+          -DPORTRAITFLOW_BUILD_TESTS=ON
+          -DPORTRAITFLOW_BUILD_BENCH=ON
+          -DPORTRAITFLOW_BUILD_EXAMPLES=ON
+
+      - name: Build PortraitFlow
+        run: cmake --build build --parallel
+
+      - name: Run CTest
+        run: ctest --test-dir build --output-on-failure -V
+
+      - name: Install SDK to clean prefix and verify no third-party leakage
+        shell: bash
+        run: |
+          cmake --install build --prefix "${RUNNER_TEMP}/pf_prefix"
+          test -f "${RUNNER_TEMP}/pf_prefix/include/portraitflow/c_api.h"
+          test -f "${RUNNER_TEMP}/pf_prefix/include/portraitflow/embed.hpp"
+          test -f "${RUNNER_TEMP}/pf_prefix/lib/cmake/PortraitFlow/PortraitFlowConfig.cmake"
+          test -f "${RUNNER_TEMP}/pf_prefix/lib/pkgconfig/portraitflow.pc"
+          if [ -e "${RUNNER_TEMP}/pf_prefix/include/lcms2.h" ] || [ -e "${RUNNER_TEMP}/pf_prefix/lib/pkgconfig/lcms2.pc" ]; then
+            echo "ERROR: third-party lcms2 leaked into install prefix!" >&2
+            exit 1
+          fi
+
+      - name: Build and run standalone examples/minimal-host (v1.0 compat)
+        shell: bash
+        run: |
+          cmake -S examples/minimal-host -B "${RUNNER_TEMP}/min_host_build" -G ${{ matrix.generator }} \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="${RUNNER_TEMP}/pf_prefix"
+          cmake --build "${RUNNER_TEMP}/min_host_build" --parallel
+          if [ "${RUNNER_OS}" = "Windows" ]; then
+            "${RUNNER_TEMP}/min_host_build/portraitflow_minimal_host.exe" "${RUNNER_TEMP}/min_out.ppm"
+          else
+            LD_LIBRARY_PATH="${RUNNER_TEMP}/pf_prefix/lib" \
+              "${RUNNER_TEMP}/min_host_build/portraitflow_minimal_host" "${RUNNER_TEMP}/min_out.ppm"
+          fi
+          test -s "${RUNNER_TEMP}/min_out.ppm"
+
+      - name: Build and run standalone examples/hybrid-host (v1.1+)
+        shell: bash
+        run: |
+          cmake -S examples/hybrid-host -B "${RUNNER_TEMP}/hyb_host_build" -G ${{ matrix.generator }} \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="${RUNNER_TEMP}/pf_prefix"
+          cmake --build "${RUNNER_TEMP}/hyb_host_build" --parallel
+          if [ "${RUNNER_OS}" = "Windows" ]; then
+            "${RUNNER_TEMP}/hyb_host_build/portraitflow_hybrid_host.exe" "${RUNNER_TEMP}/hyb_out.ppm"
+          else
+            LD_LIBRARY_PATH="${RUNNER_TEMP}/pf_prefix/lib" \
+              "${RUNNER_TEMP}/hyb_host_build/portraitflow_hybrid_host" "${RUNNER_TEMP}/hyb_out.ppm"
+          fi
+          test -s "${RUNNER_TEMP}/hyb_out.ppm"

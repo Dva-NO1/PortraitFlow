@@ -106,6 +106,8 @@ void test_p3_json_session_roundtrip() {
     auto restored = load_session_json(json_path, src, &loaded_meta);
     PF_P3_EXPECT(restored != nullptr, "load_session_json returned null");
     PF_P3_EXPECT(loaded_meta.source_path == meta.source_path, "Loaded source_path mismatch");
+    PF_P3_EXPECT(loaded_meta.engine_version == PORTRAITFLOW_VERSION_STRING,
+                 "Loaded engine_version mismatch: " + loaded_meta.engine_version);
     PF_P3_EXPECT(loaded_meta.export_color_space == ColorSpace::DisplayP3, "Loaded export color space mismatch");
     PF_P3_EXPECT(restored->export_color_space() == ColorSpace::DisplayP3,
                  "Restored session export_color_space mismatch");

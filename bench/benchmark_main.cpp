@@ -1,6 +1,7 @@
 #include "portraitflow/backend.hpp"
 #include "portraitflow/cache.hpp"
 #include "portraitflow/color_management.hpp"
+#include "portraitflow/export.h"
 #include "portraitflow/graph.hpp"
 #include "portraitflow/image.hpp"
 #include "portraitflow/image_utils.hpp"
@@ -70,7 +71,7 @@ void print_usage(const char* prog) {
         << "  --backend cpu|opencl|vulkan|all      Compute backends to benchmark (default: all; 'both'=cpu+opencl)\n"
         << "  --mode auto|cpu|gpu|hybrid           Execution mode for P0-P4 suite (default: auto)\n"
         << "  --hybrid-threshold <float_ms>        Hybrid min benefit ms (0=1.5ms default, <0=0ms forced)\n"
-        << "  --hybrid-benchmark <markdown-path>   Run v1.1.0 Three-Mode Hybrid benchmark suite and write report\n"
+        << "  --hybrid-benchmark <markdown-path>   Run Three-Mode Hybrid benchmark suite and write report\n"
         << "  --preview-w <int>                    Preview width (default: 1920)\n"
         << "  --preview-h <int>                    Preview height (default: 1280)\n"
         << "  --full-w <int>                       Full-resolution width (default: 7008)\n"
@@ -1489,7 +1490,7 @@ int run_hybrid_benchmark_suite(const BenchConfig& cfg,
 
     // Format Markdown Report.
     std::ostringstream md;
-    md << "# PortraitFlow v1.1.0 Three-Mode Hybrid Benchmark Report\n\n";
+    md << "# PortraitFlow v" << PORTRAITFLOW_VERSION_STRING << " Three-Mode Hybrid Benchmark Report\n\n";
     md << "> **Methodology & Synthetic Generator Disclosure**\n"
        << "> - All measurements were executed directly by `portraitflow_bench --hybrid-benchmark` on this host; "
        << "zero figures are estimated or interpolated.\n"

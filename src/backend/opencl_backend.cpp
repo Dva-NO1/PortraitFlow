@@ -151,6 +151,11 @@ struct OpenCLPoolState {
         cl::cl_mem mem = ctx->loader.clCreateBuffer(
             ctx->context, cl::CL_MEM_READ_WRITE, bytes, nullptr, &err);
         if (err != cl::CL_SUCCESS || !mem) {
+            clear_free();
+            mem = ctx->loader.clCreateBuffer(
+                ctx->context, cl::CL_MEM_READ_WRITE, bytes, nullptr, &err);
+        }
+        if (err != cl::CL_SUCCESS || !mem) {
             throw std::runtime_error(std::string("OpenCL clCreateBuffer failed: ") +
                                      cl::error_name(err) + " (" + std::to_string(err) + ")");
         }
@@ -993,6 +998,10 @@ public:
 
     MemoryStats device_memory_stats() const override {
         return pool_ ? pool_->get_stats() : MemoryStats{};
+    }
+
+    uint64_t device_memory_budget_bytes() const override {
+        return global_mem_bytes_;
     }
 
     TransferStats transfer_stats() const override {
@@ -1937,6 +1946,7 @@ private:
         param_buf_bytes_ = kInitialParamBytes;
 
         pool_ = std::make_shared<OpenCLPoolState>(ctx_);
+        global_mem_bytes_ = best.global_mem_bytes;
 
         const uint64_t mem_mb = best.global_mem_bytes / (1024ULL * 1024ULL);
         std::ostringstream oss;
@@ -2266,6 +2276,7 @@ private:
 
     bool available_ = false;
     bool profiling_enabled_ = false;
+    uint64_t global_mem_bytes_ = 0;
     std::string device_info_ = "Unavailable";
     std::string unavailability_reason_;
 

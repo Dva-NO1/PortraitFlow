@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(PortraitFlow VERSION 1.1.0 LANGUAGES C CXX)
+project(PortraitFlow VERSION 1.1.1 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -269,25 +269,57 @@ else()
     portraitflow_target_public_definitions(PORTRAITFLOW_ENABLE_FACEDETECT=0)
 endif()
 
-# LittleCMS (ICC color profiles & transforms)
+# LittleCMS (ICC color profiles & transforms — built privately so third-party files never pollute install prefix)
 if(PORTRAITFLOW_ENABLE_LCMS2)
-    set(LCMS2_BUILD_SHARED OFF CACHE BOOL "" FORCE)
-    set(LCMS2_BUILD_STATIC ON CACHE BOOL "" FORCE)
-    set(LCMS2_BUILD_TESTS OFF CACHE BOOL "" FORCE)
-    set(LCMS2_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
-    set(LCMS2_BUILD_PLUGINS OFF CACHE BOOL "" FORCE)
     FetchContent_Declare(
         lcms2
         URL https://github.com/mm2/Little-CMS/archive/refs/tags/lcms2.20.tar.gz
+        SOURCE_SUBDIR cmake_disabled
         DOWNLOAD_EXTRACT_TIMESTAMP TRUE
     )
     FetchContent_MakeAvailable(lcms2)
-    if(TARGET lcms2_static)
-        set(_pf_lcms2_target lcms2_static)
+    set(PORTRAITFLOW_LCMS2_SRCS
+        "${lcms2_SOURCE_DIR}/src/cmsalpha.c"
+        "${lcms2_SOURCE_DIR}/src/cmscam02.c"
+        "${lcms2_SOURCE_DIR}/src/cmscgats.c"
+        "${lcms2_SOURCE_DIR}/src/cmscnvrt.c"
+        "${lcms2_SOURCE_DIR}/src/cmserr.c"
+        "${lcms2_SOURCE_DIR}/src/cmsgamma.c"
+        "${lcms2_SOURCE_DIR}/src/cmsgmt.c"
+        "${lcms2_SOURCE_DIR}/src/cmsintrp.c"
+        "${lcms2_SOURCE_DIR}/src/cmsio0.c"
+        "${lcms2_SOURCE_DIR}/src/cmsio1.c"
+        "${lcms2_SOURCE_DIR}/src/cmslut.c"
+        "${lcms2_SOURCE_DIR}/src/cmsplugin.c"
+        "${lcms2_SOURCE_DIR}/src/cmssm.c"
+        "${lcms2_SOURCE_DIR}/src/cmsmd5.c"
+        "${lcms2_SOURCE_DIR}/src/cmsmtrx.c"
+        "${lcms2_SOURCE_DIR}/src/cmspack.c"
+        "${lcms2_SOURCE_DIR}/src/cmspcs.c"
+        "${lcms2_SOURCE_DIR}/src/cmswtpnt.c"
+        "${lcms2_SOURCE_DIR}/src/cmsxform.c"
+        "${lcms2_SOURCE_DIR}/src/cmssamp.c"
+        "${lcms2_SOURCE_DIR}/src/cmsnamed.c"
+        "${lcms2_SOURCE_DIR}/src/cmsvirt.c"
+        "${lcms2_SOURCE_DIR}/src/cmstypes.c"
+        "${lcms2_SOURCE_DIR}/src/cmsps2.c"
+        "${lcms2_SOURCE_DIR}/src/cmsopt.c"
+        "${lcms2_SOURCE_DIR}/src/cmshalf.c"
+    )
+    add_library(portraitflow_lcms2 STATIC ${PORTRAITFLOW_LCMS2_SRCS})
+    target_include_directories(portraitflow_lcms2 PUBLIC "${lcms2_SOURCE_DIR}/include")
+    if(WIN32)
+        target_compile_definitions(portraitflow_lcms2 PRIVATE HAVE_GMTIME_S=1)
     else()
-        set(_pf_lcms2_target lcms2)
+        target_compile_definitions(portraitflow_lcms2 PRIVATE HAVE_GMTIME_R=1 HasTHREADS=1)
+        target_link_libraries(portraitflow_lcms2 PUBLIC Threads::Threads m)
     endif()
-    portraitflow_target_private_build_deps(${_pf_lcms2_target})
+    if(MSVC)
+        target_compile_options(portraitflow_lcms2 PRIVATE /w)
+    else()
+        target_compile_options(portraitflow_lcms2 PRIVATE -w)
+    endif()
+    portraitflow_target_private_build_deps(portraitflow_lcms2)
     portraitflow_target_public_definitions(PORTRAITFLOW_ENABLE_LCMS2=1)
 else()
     portraitflow_target_public_definitions(PORTRAITFLOW_ENABLE_LCMS2=0)

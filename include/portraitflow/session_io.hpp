@@ -1,5 +1,6 @@
 #pragma once
 
+#include "portraitflow/export.h"
 #include "portraitflow/image.hpp"
 #include "portraitflow/pipeline.hpp"
 
@@ -9,7 +10,7 @@
 namespace portraitflow {
 
 struct SessionDocumentMetadata {
-    std::string engine_version = "0.1.0";
+    std::string engine_version = PORTRAITFLOW_VERSION_STRING;
     std::string source_path;
     int32_t source_width = 0;
     int32_t source_height = 0;

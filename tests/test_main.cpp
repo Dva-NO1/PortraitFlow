@@ -27,6 +27,7 @@ void test_host_buffer_pool_reuse();
 void test_graph_host_pool_reuse_and_bounded_peak();
 void test_opencl_pool_reuse_and_gpu_residency();
 void test_vulkan_pool_reuse_and_gpu_residency();
+void test_vram_budget_and_multistage_reuse();
 
 // tests/test_operators_backends.cpp
 void test_p15_operators_effect_and_identity();
@@ -94,6 +95,8 @@ int main() {
          &portraitflow_tests::test_opencl_pool_reuse_and_gpu_residency},
         {"memory_pool/vulkan_pool_reuse_and_gpu_residency",
          &portraitflow_tests::test_vulkan_pool_reuse_and_gpu_residency},
+        {"memory_pool/vram_budget_and_multistage_reuse",
+         &portraitflow_tests::test_vram_budget_and_multistage_reuse},
 
         {"operators_backends/p15_operators_effect_and_identity",
          &portraitflow_tests::test_p15_operators_effect_and_identity},

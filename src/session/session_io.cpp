@@ -367,7 +367,7 @@ std::string serialize_session_json(const PortraitSession& session,
     }
 
     json metadata_json = {
-        {"engine_version", meta.engine_version.empty() ? std::string("0.1.0") : meta.engine_version},
+        {"engine_version", meta.engine_version.empty() ? std::string(PORTRAITFLOW_VERSION_STRING) : meta.engine_version},
         {"source_path", meta.source_path},
         {"source_width", source_width},
         {"source_height", source_height},

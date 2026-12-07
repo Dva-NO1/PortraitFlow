@@ -1,5 +1,6 @@
 #include "portraitflow/graph.hpp"
 #include "graph/hybrid_executor.hpp"
+#include "portraitflow/face_analysis.hpp"
 #include "portraitflow/operators.hpp"
 
 #include <algorithm>
@@ -677,6 +678,94 @@ ConstImagePtr ComputeGraph::execute(NodeId output_node,
         cache_[order[end_idx]] = std::move(entry);
     };
 
+    // Track remaining downstream consumers per node so large GPU graphs can recycle dead
+    // intermediate VRAM buffers back to the device pool when approaching the device budget.
+    std::unordered_map<NodeId, uint32_t> remaining_uses;
+    for (NodeId dst_id : order) {
+        if (needed.find(dst_id) == needed.end()) {
+            continue;
+        }
+        auto inc_it = incoming_.find(dst_id);
+        if (inc_it == incoming_.end()) {
+            continue;
+        }
+        std::unordered_set<NodeId> seen_up;
+        for (const auto& binding : inc_it->second) {
+            if (seen_up.insert(binding.second.node).second) {
+                ++remaining_uses[binding.second.node];
+            }
+        }
+    }
+
+    const uint64_t vram_budget = backend.device_memory_budget_bytes();
+    const uint64_t vram_soft_limit =
+        (backend.type() != BackendType::CPU && vram_budget > 0)
+            ? (vram_budget * 55ULL / 100ULL)
+            : 0ULL;
+    std::vector<NodeId> recyclable_nodes;
+    std::unordered_set<NodeId> recyclable_seen;
+
+    auto release_dead_vram_if_needed = [&](size_t range_start, size_t range_end) {
+        std::unordered_set<NodeId> range_nodes;
+        for (size_t k = range_start; k <= range_end; ++k) {
+            range_nodes.insert(order[k]);
+        }
+        for (size_t k = range_start; k <= range_end; ++k) {
+            auto inc_it = incoming_.find(order[k]);
+            if (inc_it == incoming_.end()) continue;
+            std::unordered_set<NodeId> seen_up;
+            for (const auto& binding : inc_it->second) {
+                const NodeId src_id = binding.second.node;
+                if (!seen_up.insert(src_id).second) continue;
+                auto ru_it = remaining_uses.find(src_id);
+                if (ru_it != remaining_uses.end() && ru_it->second > 0) {
+                    --ru_it->second;
+                    if (ru_it->second == 0 && src_id != output_node &&
+                        range_nodes.find(src_id) == range_nodes.end() &&
+                        recyclable_seen.insert(src_id).second) {
+                        recyclable_nodes.push_back(src_id);
+                    }
+                }
+            }
+        }
+
+        if (vram_soft_limit == 0ULL || recyclable_nodes.empty()) {
+            return;
+        }
+
+        size_t write_idx = 0;
+        for (size_t idx = 0; idx < recyclable_nodes.size(); ++idx) {
+            const NodeId dead_id = recyclable_nodes[idx];
+            if (backend.device_memory_stats().current_bytes < vram_soft_limit) {
+                recyclable_nodes[write_idx++] = dead_id;
+                continue;
+            }
+            auto node_it = nodes_.find(dead_id);
+            auto c_it = cache_.find(dead_id);
+            if (node_it == nodes_.end() || c_it == cache_.end() || !c_it->second.valid) {
+                continue;
+            }
+            if (dynamic_cast<const SourceNode*>(node_it->second.get()) != nullptr) {
+                continue;
+            }
+            if (dynamic_cast<const FaceAnalysisNode*>(node_it->second.get()) != nullptr) {
+                // Keep host masks/landmarks intact so FaceAnalysis remains a 100% cache hit,
+                // while returning large multi-hundred-MB GPU mask buffers to the VRAM pool.
+                for (const auto& kv : c_it->second.outputs) {
+                    if (kv.first == "landmarks" || !kv.second) continue;
+                    if (kv.second->has_host_memory() && kv.second->device_handle() != nullptr &&
+                        kv.second->byte_size() >= (64ULL * 1024ULL * 1024ULL)) {
+                        kv.second->set_device_handle(nullptr);
+                        kv.second->mark_host_modified();
+                    }
+                }
+                continue;
+            }
+            c_it->second.reset();
+        }
+        recyclable_nodes.resize(write_idx);
+    };
+
     // Execute required nodes in deterministic topological order with fine-grained caching & optional fusion.
     constexpr size_t kMaxFusedOps = 64;
     for (size_t i = 0; i < order.size(); ++i) {
@@ -805,6 +894,7 @@ ConstImagePtr ComputeGraph::execute(NodeId output_node,
                         fused_outputs["high"] = std::move(out_high);
                     }
                     commit_fused_pass(i, end_idx, pass_ms, fused_roi, std::move(fused_outputs));
+                    release_dead_vram_if_needed(i, end_idx);
 
                     i = end_idx;
                     continue;
@@ -892,6 +982,7 @@ ConstImagePtr ComputeGraph::execute(NodeId output_node,
                     std::unordered_map<std::string, ConstImagePtr> fused_outputs;
                     fused_outputs["image"] = std::move(out_img);
                     commit_fused_pass(i, end_idx, pass_ms, fused_roi, std::move(fused_outputs));
+                    release_dead_vram_if_needed(i, end_idx);
 
                     i = end_idx;
                     continue;
@@ -960,6 +1051,7 @@ ConstImagePtr ComputeGraph::execute(NodeId output_node,
         entry.valid = true;
         cache_[id] = std::move(entry);
         dirty_nodes_.erase(id);
+        release_dead_vram_if_needed(i, i);
     }
 
     // Drain async GPU/worker queue BEFORE host readback so sync_wait_ms and d2h_ms are measured separately.

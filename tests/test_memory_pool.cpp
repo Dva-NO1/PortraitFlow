@@ -1,4 +1,5 @@
 #include "portraitflow/backend.hpp"
+#include "portraitflow/face_analysis.hpp"
 #include "portraitflow/graph.hpp"
 #include "portraitflow/image.hpp"
 #include "portraitflow/image_utils.hpp"
@@ -257,6 +258,89 @@ void test_vulkan_pool_reuse_and_gpu_residency() {
         return;
     }
     run_gpu_pool_reuse_and_residency_test(*vk, "Vulkan");
+}
+
+void test_vram_budget_and_multistage_reuse() {
+    auto cpu = create_cpu_backend(0);
+    PF_EXPECT(cpu->device_memory_budget_bytes() == 0,
+              "CPU backend should report 0 device_memory_budget_bytes()");
+
+    auto src = generate_detectable_synthetic_portrait(384, 256, 777);
+    const auto specs = make_p2_effect_specs(10);
+    HostBufferPool host_pool;
+
+    // CPU reference output for numerical parity verification.
+    auto cpu_pipe = build_portrait_pipeline(src->clone(), specs, true, 4.0f, true);
+    ExecuteOptions cpu_opts;
+    cpu_opts.tile_size = 128;
+    cpu_opts.ensure_host_output = true;
+    cpu_opts.force_full_recompute = true;
+    auto cpu_ref = cpu_pipe.graph.execute(
+        cpu_pipe.output_id, cpu_pipe.output_port, *cpu, host_pool, cpu_opts);
+    PF_EXPECT(cpu_ref != nullptr && cpu_ref->has_host_memory(), "CPU 10-op reference failed");
+    auto cpu_ref_copy = cpu_ref->clone();
+
+    auto check_gpu = [&](std::unique_ptr<ComputeBackend> gpu, const std::string& label) {
+        if (!gpu || !gpu->is_available()) {
+            std::cout << "  [SKIP] " << label << " unavailable for VRAM budget test\n";
+            return;
+        }
+        const uint64_t budget = gpu->device_memory_budget_bytes();
+        PF_EXPECT(budget >= 128ULL * 1024ULL * 1024ULL,
+                  label + " expected device_memory_budget_bytes >= 128 MB, got " +
+                      std::to_string(budget));
+
+        gpu->clear_pool();
+        gpu->reset_stats();
+
+        {
+            auto pipe = build_portrait_pipeline(src->clone(), specs, true, 4.0f, true);
+
+            // GPU mode (unfused 10-op + FaceAnalysis, 2 runs to verify pool reuse and clean cleanup).
+            ExecuteOptions gpu_opts;
+            gpu_opts.tile_size = 128;
+            gpu_opts.ensure_host_output = true;
+            gpu_opts.force_full_recompute = true;
+            gpu_opts.execution_mode = ExecutionMode::GPU;
+            auto gpu_out = pipe.graph.execute_hybrid(
+                pipe.output_id, pipe.output_port, *cpu, gpu.get(), host_pool, gpu_opts);
+            PF_EXPECT(gpu_out != nullptr && gpu_out->has_host_memory(), label + " GPU 10-op null");
+            const ImageDiffMetrics gpu_diff = compare_images(*cpu_ref_copy, *gpu_out);
+            PF_EXPECT(gpu_diff.max_abs_diff < 1e-3f && gpu_diff.rmse < 1e-4f,
+                      label + " GPU 10-op parity drift: max_abs=" +
+                          std::to_string(gpu_diff.max_abs_diff) + " rmse=" +
+                          std::to_string(gpu_diff.rmse));
+
+            // Forced HYBRID mode on the same 10-op + FaceAnalysis graph.
+            ExecuteOptions hyb_opts = gpu_opts;
+            hyb_opts.execution_mode = ExecutionMode::Hybrid;
+            hyb_opts.hybrid_min_benefit_ms = -1.0f;
+            ExecutionStats hyb_stats;
+            auto hyb_out = pipe.graph.execute_hybrid(
+                pipe.output_id, pipe.output_port, *cpu, gpu.get(), host_pool, hyb_opts, &hyb_stats);
+            PF_EXPECT(hyb_out != nullptr && hyb_out->has_host_memory(), label + " Hybrid 10-op null");
+            PF_EXPECT(!hyb_stats.hybrid.used_fallback &&
+                          hyb_stats.hybrid.effective_mode == ExecutionMode::Hybrid,
+                      label + " forced Hybrid 10-op fell back: " + hyb_stats.hybrid.fallback_reason);
+            const ImageDiffMetrics hyb_diff = compare_images(*cpu_ref_copy, *hyb_out);
+            PF_EXPECT(hyb_diff.max_abs_diff < 1e-3f && hyb_diff.rmse < 1e-4f,
+                      label + " Hybrid 10-op parity drift: max_abs=" +
+                          std::to_string(hyb_diff.max_abs_diff) + " rmse=" +
+                          std::to_string(hyb_diff.rmse));
+
+            const auto dev_stats = gpu->device_memory_stats();
+            PF_EXPECT(dev_stats.pool_hits > 0,
+                      label + " expected device pool_hits > 0 across 10-op runs");
+        }
+
+        const auto post_stats = gpu->device_memory_stats();
+        PF_EXPECT(post_stats.in_use_buffers == 0,
+                  label + " expected 0 in_use_buffers after 10-op graph teardown, got " +
+                      std::to_string(post_stats.in_use_buffers));
+    };
+
+    check_gpu(create_vulkan_backend(), "Vulkan");
+    check_gpu(create_opencl_backend(), "OpenCL");
 }
 
 }  // namespace portraitflow_tests

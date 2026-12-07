@@ -1,4 +1,4 @@
-# PortraitFlow（映盒布丁）宿主集成指南（v1.1.0）
+# PortraitFlow（映盒布丁）宿主集成指南（v1.1.1）
 
 本文档面向需要将 **PortraitFlow** 非破坏性人像图像处理引擎嵌入到现有桌面/服务端/插件宿主软件中的 C/C++ 开发者，涵盖构建安装、CMake / `pkg-config` 接入、C11 ABI 与 C++17 RAII 用法、零接管像素视图、宿主回调注入、线程安全契约及二进制兼容规范。
 
@@ -6,7 +6,7 @@
 
 ## 1. 嵌入式架构与隔离边界
 
-自 `v1.0.1` 起（在 `v1.1.0` 中保持 ABI v1 完全向后兼容），PortraitFlow 提供两层稳定公共接入面：
+自 `v1.0.1` 起（在 `v1.1.x` 中保持 ABI v1 完全向后兼容），PortraitFlow 提供两层稳定公共接入面：
 
 1. **纯 C11 稳定 ABI**（[`include/portraitflow/export.h`](include/portraitflow/export.h) + [`include/portraitflow/c_api.h`](include/portraitflow/c_api.h)）：
    - 仅依赖 `<stddef.h>` 与 `<stdint.h>`，无 C++ 标准库 ABI 暴露，跨编译器（MSVC / Clang / GCC / MinGW）及 FFI（Rust / C# / Python ctypes / Swift 等）二进制安全。
@@ -27,12 +27,12 @@
 
 | CMake Target | 别名 / 导入目标 | 输出产物（Windows MSVC / MinGW） | 输出产物（Linux） | 用途 |
 | --- | --- | --- | --- | --- |
-| `portraitflow` | `PortraitFlow::portraitflow` | `PortraitFlow.dll` + `PortraitFlow.lib` / `libPortraitFlow.dll` + `libPortraitFlow.dll.a` | `libPortraitFlow.so.1.1.0`（`SONAME` `1`） | **推荐**宿主动态集成（隔离内部依赖与符号） |
+| `portraitflow` | `PortraitFlow::portraitflow` | `PortraitFlow.dll` + `PortraitFlow.lib` / `libPortraitFlow.dll` + `libPortraitFlow.dll.a` | `libPortraitFlow.so.1.1.1`（`SONAME` `1`） | **推荐**宿主动态集成（隔离内部依赖与符号） |
 | `portraitflow_static` | `PortraitFlow::portraitflow_static`（内部别名 `PortraitFlow::PortraitFlow`） | `PortraitFlowStatic.lib` / `libPortraitFlowStatic.a` | `libPortraitFlowStatic.a` | 内部 CLI/测试或需要静态链接的场景 |
 
 若显式传入 `-DPORTRAITFLOW_BUILD_SHARED=OFF`，则仅生成静态库目标 `PortraitFlow::portraitflow`（输出名为 `PortraitFlow`），且 `PF_API` 自动展开为空（无 `dllimport` 修饰）。
 
-第三方源码依赖（`Vulkan-Headers`、`stb`、`libtiff`、`LibRaw`、`libfacedetection`、`lcms2`、`nlohmann/json`）均通过 CMake `FetchContent` 自动拉取并**静态编译合入** PortraitFlow，运行时无额外第三方 DLL 依赖（GPU 驱动 `OpenCL.dll` / `vulkan-1.dll` 仍按需动态加载，环境缺失时自动回退 CPU 后端）。
+第三方源码依赖（`Vulkan-Headers`、`stb`、`libtiff`、`LibRaw`、`libfacedetection`、`lcms2`、`nlohmann/json`）均通过 CMake `FetchContent` 自动拉取并**静态编译合入** PortraitFlow，运行时无额外第三方 DLL 依赖，`cmake --install` 安装前缀内**零第三方头文件/静态库/`.pc` 文件泄露**（GPU 驱动 `OpenCL.dll` / `vulkan-1.dll` 仍按需动态加载，环境缺失时自动回退 CPU 后端）。
 
 ### 2.2 构建与安装命令
 
@@ -95,7 +95,7 @@ cmake --install build --prefix /opt/portraitflow
 ### 3.1 方式一：CMake `find_package(PortraitFlow 1.0)` / `find_package(PortraitFlow 1.1)`（推荐）
 
 由于 CMake 包版本校验采用 `SameMajorVersion` 策略：
-- **现有宿主兼容**：使用 `find_package(PortraitFlow 1.0 CONFIG REQUIRED)` 可继续无缝匹配 `v1.1.0` 安装包，无需改动已有工程脚本。
+- **现有宿主兼容**：使用 `find_package(PortraitFlow 1.0 CONFIG REQUIRED)` 可继续无缝匹配 `v1.1.x` 安装包，无需改动已有工程脚本。
 - **要求 v1.1.0 特性**：若宿主使用三模式调度或混合统计接口（`pf_execution_mode_t`、`pf_hybrid_stats_t`、`embed::ExecutionMode`、`embed::HybridStats`），推荐声明 `find_package(PortraitFlow 1.1 CONFIG REQUIRED)` 以确保不会链接到低于 `1.1.0` 的安装版本（示例工程见 [`examples/hybrid-host/`](examples/hybrid-host/)）。
 
 在宿主项目的 `CMakeLists.txt` 中：

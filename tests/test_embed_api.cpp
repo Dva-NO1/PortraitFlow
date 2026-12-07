@@ -377,14 +377,14 @@ bool active_pixels_differ(const std::vector<uint8_t>& a,
 void test_version_and_abi() {
     PF_CHECK(PORTRAITFLOW_VERSION_MAJOR == 1);
     PF_CHECK(PORTRAITFLOW_VERSION_MINOR == 1);
-    PF_CHECK(PORTRAITFLOW_VERSION_PATCH == 0);
-    PF_CHECK(std::strcmp(PORTRAITFLOW_VERSION_STRING, "1.1.0") == 0);
+    PF_CHECK(PORTRAITFLOW_VERSION_PATCH == 1);
+    PF_CHECK(std::strcmp(PORTRAITFLOW_VERSION_STRING, "1.1.1") == 0);
     PF_CHECK(PORTRAITFLOW_ABI_VERSION == 1U);
 
-    PF_CHECK(std::strcmp(pf_version_string(), "1.1.0") == 0);
+    PF_CHECK(std::strcmp(pf_version_string(), "1.1.1") == 0);
     int maj = -1, min = -1, pat = -1;
     pf_version_numbers(&maj, &min, &pat);
-    PF_CHECK(maj == 1 && min == 1 && pat == 0);
+    PF_CHECK(maj == 1 && min == 1 && pat == 1);
     pf_version_numbers(nullptr, nullptr, nullptr);
     int only_maj = 0;
     pf_version_numbers(&only_maj, nullptr, nullptr);
@@ -401,10 +401,10 @@ void test_version_and_abi() {
     PF_CHECK(std::strcmp(pf_execution_mode_name(PF_EXECUTION_MODE_GPU), "GPU") == 0);
     PF_CHECK(std::strcmp(pf_execution_mode_name(PF_EXECUTION_MODE_HYBRID), "HYBRID") == 0);
 
-    PF_CHECK(pf::version_string() == "1.1.0");
+    PF_CHECK(pf::version_string() == "1.1.1");
     int cpp_maj = 0, cpp_min = 0, cpp_pat = 0;
     pf::version_numbers(cpp_maj, cpp_min, cpp_pat);
-    PF_CHECK(cpp_maj == 1 && cpp_min == 1 && cpp_pat == 0);
+    PF_CHECK(cpp_maj == 1 && cpp_min == 1 && cpp_pat == 1);
     PF_CHECK(pf::abi_version() == 1U);
     PF_CHECK(std::string(pf::status_name(pf::Status::NotFound)) == "NOT_FOUND");
     PF_CHECK(std::string(pf::execution_mode_name(pf::ExecutionMode::Hybrid)) == "HYBRID");

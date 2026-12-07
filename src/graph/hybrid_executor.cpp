@@ -36,9 +36,9 @@ struct BackendProfile {
     double d2h_ms_per_mb;
 };
 
-// Seeded from docs/benchmark-results.md (32-thread CPU, OpenCL & Vulkan RTX 5060).
+// Seeded from measured 32-thread CPU (v1.1.1 optimized kernels) and OpenCL/Vulkan RTX 5060 priors.
 constexpr BackendProfile kCpuProfile{
-    28.0, 42.0, 9.0, 2.5, 7.2, 30.0,
+    20.0, 31.0, 7.5, 2.2, 6.0, 18.0,
     0.04, 0.0, 0.0, 0.0, 0.0
 };
 
@@ -891,6 +891,7 @@ void HybridExecutor::observe_single_execution(ComputeGraph& graph,
     w.enable_fusion = opts.enable_fusion;
     w.cpu_threads = (backend.type() == BackendType::CPU) ? parse_cpu_threads(backend) : 0u;
 
+    double non_spatial_node_ms = 0.0;
     const std::unordered_set<NodeId> executed_set(stats.executed_nodes.begin(), stats.executed_nodes.end());
     for (NodeId id : order) {
         if (executed_set.find(id) == executed_set.end()) {
@@ -898,6 +899,10 @@ void HybridExecutor::observe_single_execution(ComputeGraph& graph,
         }
         const auto& node = graph.nodes_.at(id);
         if (is_global_non_spatial_node(node.get())) {
+            const auto t_it = stats.node_ms.find(id);
+            if (t_it != stats.node_ms.end()) {
+                non_spatial_node_ms += t_it->second;
+            }
             continue;
         }
         bool is_standalone_tex = false;
@@ -926,7 +931,16 @@ void HybridExecutor::observe_single_execution(ComputeGraph& graph,
     const double output_mp =
         (static_cast<double>(target_roi.width) * static_cast<double>(target_roi.height)) / 1e6;
     const double base_ms = graph.cost_model_.baseline_compute_ms(backend.type(), w, output_mp);
-    const double pure_compute_ms = stats.phases.compute_ms + stats.phases.composite_ms;
+    const double spatial_compute_ms =
+        std::max(0.0, (stats.phases.compute_ms + stats.phases.composite_ms) - non_spatial_node_ms);
+    double pure_compute_ms = spatial_compute_ms;
+    if (backend.type() != BackendType::CPU) {
+        if (stats.phases.has_gpu_kernel_timing && stats.phases.gpu_kernel_ms >= 0.05) {
+            pure_compute_ms = stats.phases.gpu_kernel_ms;
+        } else {
+            pure_compute_ms = spatial_compute_ms + stats.phases.sync_wait_ms;
+        }
+    }
     const double h2d_mb = static_cast<double>(stats.transfers.h2d_bytes) / (1024.0 * 1024.0);
     const double d2h_mb = static_cast<double>(stats.transfers.d2h_bytes) / (1024.0 * 1024.0);
 
@@ -2101,7 +2115,80 @@ cache_miss_path:
         return ptr;
     };
 
-    for (HybridStage& st : stages) {
+    // Check if stage buffer footprint would pressure dedicated VRAM; if so, enable stage-buffer
+    // ping-pong aliasing (keeping full per-node intermediate caching when VRAM fits comfortably).
+    const uint64_t frame_bytes =
+        static_cast<uint64_t>(std::max<int32_t>(1, img_w)) *
+        static_cast<uint64_t>(std::max<int32_t>(1, img_h)) * 4ULL * sizeof(float);
+    uint64_t total_stage_gpu_ports = 0;
+    for (const HybridStage& st : stages) {
+        if (st.kind != StageKind::Bypass) {
+            total_stage_gpu_ports += static_cast<uint64_t>(st.output_ports.size());
+        }
+    }
+    const uint64_t gpu_vram_budget = gpu_backend->device_memory_budget_bytes();
+    const bool compact_stage_buffers =
+        (gpu_vram_budget > 0 &&
+         stages.size() >= 3u &&
+         total_stage_gpu_ports * frame_bytes > (gpu_vram_budget * 45ULL / 100ULL));
+
+    // Compute per-stage last consumer index for safe ping-pong slot recycling.
+    std::vector<size_t> stage_last_use(stages.size(), 0u);
+    if (compact_stage_buffers) {
+        for (size_t s = 0; s < stages.size(); ++s) {
+            stage_last_use[s] = (stages[s].tail_id == output_node) ? stages.size() : s;
+        }
+        auto note_stage_ref = [&](const PortRef& ref, size_t consumer_idx) {
+            if (!ref.valid()) return;
+            auto it = node_to_stage.find(ref.node);
+            if (it != node_to_stage.end()) {
+                stage_last_use[it->second] = std::max(stage_last_use[it->second], consumer_idx);
+            }
+        };
+        for (size_t s = 0; s < stages.size(); ++s) {
+            note_stage_ref(stages[s].in_image_ref, s);
+            note_stage_ref(stages[s].in_low_ref, s);
+            note_stage_ref(stages[s].in_high_ref, s);
+            note_stage_ref(stages[s].in_mask_ref, s);
+        }
+        // Propagate lifetimes backward through Bypass stages so forwarded inputs stay live.
+        for (size_t s = stages.size(); s-- > 0;) {
+            if (stages[s].kind != StageKind::Bypass) continue;
+            auto propagate_bypass = [&](const PortRef& ref) {
+                if (!ref.valid()) return;
+                auto it = node_to_stage.find(ref.node);
+                if (it != node_to_stage.end()) {
+                    stage_last_use[it->second] =
+                        std::max(stage_last_use[it->second], stage_last_use[s]);
+                }
+            };
+            propagate_bypass(stages[s].in_image_ref);
+            propagate_bypass(stages[s].in_low_ref);
+            propagate_bypass(stages[s].in_high_ref);
+        }
+    }
+
+    std::vector<ImagePtr> free_cpu_stage_bufs;
+    std::vector<ImagePtr> free_gpu_stage_bufs;
+    auto acquire_stage_cpu = [&]() -> ImagePtr {
+        if (compact_stage_buffers && !free_cpu_stage_bufs.empty()) {
+            ImagePtr b = std::move(free_cpu_stage_bufs.back());
+            free_cpu_stage_bufs.pop_back();
+            return b;
+        }
+        return cpu_backend.create_buffer(img_w, img_h, host_pool, false);
+    };
+    auto acquire_stage_gpu = [&]() -> ImagePtr {
+        if (compact_stage_buffers && !free_gpu_stage_bufs.empty()) {
+            ImagePtr b = std::move(free_gpu_stage_bufs.back());
+            free_gpu_stage_bufs.pop_back();
+            return b;
+        }
+        return gpu_backend->create_buffer(img_w, img_h, host_pool, true);
+    };
+
+    for (size_t s = 0; s < stages.size(); ++s) {
+        HybridStage& st = stages[s];
         // Clear stale cache entries for nodes executed in this stage.
         for (NodeId nid : st.node_ids) {
             auto c_it = graph.cache_.find(nid);
@@ -2126,20 +2213,41 @@ cache_miss_path:
                 st.cpu_out_image =
                     (is_final_stage && output_port == "image")
                         ? unified_host_out
-                        : cpu_backend.create_buffer(img_w, img_h, host_pool, false);
-                st.gpu_out_image = gpu_backend->create_buffer(img_w, img_h, host_pool, true);
+                        : acquire_stage_cpu();
+                st.gpu_out_image = acquire_stage_gpu();
             } else if (port == "low") {
                 st.cpu_out_low =
                     (is_final_stage && output_port == "low")
                         ? unified_host_out
-                        : cpu_backend.create_buffer(img_w, img_h, host_pool, false);
-                st.gpu_out_low = gpu_backend->create_buffer(img_w, img_h, host_pool, true);
+                        : acquire_stage_cpu();
+                st.gpu_out_low = acquire_stage_gpu();
             } else if (port == "high") {
                 st.cpu_out_high =
                     (is_final_stage && output_port == "high")
                         ? unified_host_out
-                        : cpu_backend.create_buffer(img_w, img_h, host_pool, false);
-                st.gpu_out_high = gpu_backend->create_buffer(img_w, img_h, host_pool, true);
+                        : acquire_stage_cpu();
+                st.gpu_out_high = acquire_stage_gpu();
+            }
+        }
+
+        // Return upstream stage slots whose last consumer was this stage `s` for reuse by `s + 1`.
+        if (compact_stage_buffers) {
+            for (size_t u = 0; u < s; ++u) {
+                if (stages[u].kind == StageKind::Bypass || stage_last_use[u] != s) {
+                    continue;
+                }
+                if (stages[u].cpu_out_image && stages[u].cpu_out_image != unified_host_out) {
+                    free_cpu_stage_bufs.push_back(stages[u].cpu_out_image);
+                }
+                if (stages[u].cpu_out_low && stages[u].cpu_out_low != unified_host_out) {
+                    free_cpu_stage_bufs.push_back(stages[u].cpu_out_low);
+                }
+                if (stages[u].cpu_out_high && stages[u].cpu_out_high != unified_host_out) {
+                    free_cpu_stage_bufs.push_back(stages[u].cpu_out_high);
+                }
+                if (stages[u].gpu_out_image) free_gpu_stage_bufs.push_back(stages[u].gpu_out_image);
+                if (stages[u].gpu_out_low) free_gpu_stage_bufs.push_back(stages[u].gpu_out_low);
+                if (stages[u].gpu_out_high) free_gpu_stage_bufs.push_back(stages[u].gpu_out_high);
             }
         }
     }
@@ -2480,6 +2588,12 @@ cache_miss_path:
             }
         }
 
+        if (compact_stage_buffers && st.tail_id != output_node) {
+            // Aliased ping-pong intermediate buffers are not retained as standalone caches.
+            graph.cache_[st.tail_id].reset();
+            continue;
+        }
+
         ComputeGraph::CacheEntry entry;
         entry.valid = true;
         entry.is_hybrid = true;
@@ -2506,6 +2620,28 @@ cache_miss_path:
             }
         }
         graph.cache_[st.tail_id] = std::move(entry);
+    }
+
+    // Under VRAM pressure, drop large FaceAnalysis GPU mask handles (keeping host masks intact).
+    if (compact_stage_buffers) {
+        for (NodeId id : order) {
+            auto node_it = graph.nodes_.find(id);
+            auto c_it = graph.cache_.find(id);
+            if (node_it == graph.nodes_.end() || c_it == graph.cache_.end() || !c_it->second.valid) {
+                continue;
+            }
+            if (dynamic_cast<const FaceAnalysisNode*>(node_it->second.get()) == nullptr) {
+                continue;
+            }
+            for (const auto& kv : c_it->second.outputs) {
+                if (kv.first == "landmarks" || !kv.second) continue;
+                if (kv.second->has_host_memory() && kv.second->device_handle() != nullptr &&
+                    kv.second->byte_size() >= (64ULL * 1024ULL * 1024ULL)) {
+                    kv.second->set_device_handle(nullptr);
+                    kv.second->mark_host_modified();
+                }
+            }
+        }
     }
 
     // Calibrate HybridCostModel with observed CPU tiles, GPU batches, and PCIe transfers.

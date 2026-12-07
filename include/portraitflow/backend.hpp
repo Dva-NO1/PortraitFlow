@@ -111,6 +111,7 @@ public:
     }
 
     virtual MemoryStats device_memory_stats() const = 0;
+    virtual uint64_t device_memory_budget_bytes() const { return 0; }
     virtual TransferStats transfer_stats() const = 0;
     virtual PhaseTimingStats timing_stats() const { return PhaseTimingStats{}; }
     virtual void reset_stats() = 0;

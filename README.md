@@ -1,10 +1,10 @@
 # PortraitFlow（映盒布丁）
 
-> **当前版本：`v1.1.0` 可嵌入与三模式异构调度发行版** · [宿主集成指南 (EMBEDDING.md)](EMBEDDING.md) · [版本更新日志 (CHANGELOG.md)](CHANGELOG.md) · [最小宿主示例 (examples/minimal-host/)](examples/minimal-host/) · [三模式混合示例 (examples/hybrid-host/)](examples/hybrid-host/) · [v1.1.0 混合基准报告 (docs/v1.1.0-hybrid-benchmark.md)](docs/v1.1.0-hybrid-benchmark.md)
+> **当前版本：`v1.1.1` 可嵌入、三模式异构调度与显存/CPU 优化发行版** · [宿主集成指南 (EMBEDDING.md)](EMBEDDING.md) · [版本更新日志 (CHANGELOG.md)](CHANGELOG.md) · [最小宿主示例 (examples/minimal-host/)](examples/minimal-host/) · [三模式混合示例 (examples/hybrid-host/)](examples/hybrid-host/) · [v1.1.1 优化实测报告 (docs/v1.1.1-optimization-report.md)](docs/v1.1.1-optimization-report.md)
 
 高性能 GPU 加速及 CPU+GPU 协同的非破坏性图像处理引擎（C++17 核心库 `PortraitFlow`：提供 `Auto` / `CPU` / `GPU` / `Hybrid` 三模式动态调度、纯 C11 稳定嵌入 ABI `c_api.h`、无内部依赖纯头文件 C++17 RAII 封装 `embed.hpp`，以及 Shared + Static CMake/pkg-config 分发包），基于统一 DAG 计算图、共享频率分解、无缝分块（Tiling）、内存/显存池复用与 GPU 数据驻留架构设计，与 UI 框架完全解耦（不依赖 Qt 或任何 GUI 库）。
 
-> 唯一需求与架构依据见 [ENGINE-SPEC.md](ENGINE-SPEC.md)。本 README 严格区分**已实现并实测验证**与**未完成/待补**内容，所有性能数据均来自本机真实运行输出，详见 [docs/benchmark-results.md](docs/benchmark-results.md)、[docs/v1.1.0-hybrid-benchmark.md](docs/v1.1.0-hybrid-benchmark.md)、[docs/p0-bottleneck-analysis.md](docs/p0-bottleneck-analysis.md) 与 [docs/decisions.md](docs/decisions.md)。
+> 唯一需求与架构依据见 [ENGINE-SPEC.md](ENGINE-SPEC.md)。本 README 严格区分**已实现并实测验证**与**未完成/待补**内容，所有性能数据均来自本机真实运行输出，详见 [docs/benchmark-results.md](docs/benchmark-results.md)、[docs/v1.1.1-optimization-report.md](docs/v1.1.1-optimization-report.md)、[docs/v1.1.0-hybrid-benchmark.md](docs/v1.1.0-hybrid-benchmark.md)、[docs/p0-bottleneck-analysis.md](docs/p0-bottleneck-analysis.md) 与 [docs/decisions.md](docs/decisions.md)。
 
 ---
 
@@ -55,16 +55,18 @@ flowchart TD
 
 ```text
 PortraitFlow/
-├── CMakeLists.txt                     # C++17 CMake 工程（v1.1.0，Shared+Static 库 / install / 测试 / 基准 / 演示）
-├── CHANGELOG.md                       # Keep a Changelog 版本变更日志（v1.0.0 – v1.1.0）
+├── CMakeLists.txt                     # C++17 CMake 工程（v1.1.1，Shared+Static 库 / 纯净 install / 测试 / 基准 / 演示）
+├── CHANGELOG.md                       # Keep a Changelog 版本变更日志（v1.0.0 – v1.1.1）
 ├── EMBEDDING.md                       # 宿主软件嵌入集成指南（CMake / pkg-config / C11 / C++17 / 三模式调度 / ABI 兼容）
 ├── ENGINE-SPEC.md                     # 项目技术定义文档（唯一需求依据）
 ├── README.md                          # 本文档
+├── .gitattributes                     # 跨平台换行与二进制规则
+├── .github/workflows/ci.yml           # GitHub Actions 自动化构建、CTest、纯净安装与外部宿主消费验证 CI
 ├── cmake/
 │   ├── PortraitFlowConfig.cmake.in    # find_package(PortraitFlow 1.0 / 1.1) 包配置模板
 │   └── portraitflow.pc.in             # pkg-config 元数据模板
 ├── include/portraitflow/              # 公开头文件（无 GUI 依赖）
-│   ├── export.h                       # 版本宏（1.1.0）、ABI 版本号（1）与 PF_API 导出宏
+│   ├── export.h                       # 版本宏（1.1.1）、ABI 版本号（1）与 PF_API 导出宏
 │   ├── c_api.h                        # 纯 C11 稳定可嵌入 ABI（30 个 PF_API 入口，含三模式与 HybridStats）
 │   ├── embed.hpp                      # 纯头文件 C++17 RAII 封装（仅依赖 c_api.h 与 STL）
 │   ├── types.hpp                      # 基础类型、ExecutionMode、HybridStats、Rect、ParamValue、统计结构
@@ -92,12 +94,13 @@ PortraitFlow/
 │   ├── runtime/                       # MultiLevelCache (L1/L2/L3) 与 AsyncTaskScheduler / BatchProcessor
 │   ├── backend/                       # CPU、OpenCL、Vulkan（11 个 GLSL/SPIR-V 着色器）、工厂
 │   └── operators/                     # 纹理（磨皮/质感/水润）、色彩（4项）、几何形变（3项）
-├── tests/                             # 单元测试（32 项核心单测含 test_hybrid_execution.cpp + 10 项 test_embed_api.cpp）
-├── bench/                             # 按 ENGINE-SPEC 5.1 及 v1.1.0 三模式口径的 CLI 基准程序
+├── tests/                             # 单元测试（33 项核心单测含显存预算复用与混合调度 + 10 项 test_embed_api.cpp）
+├── bench/                             # 按 ENGINE-SPEC 5.1 及三模式口径的 CLI 基准程序
 ├── examples/                          # demo_main / batch_main CLI + minimal-host/ + hybrid-host/ 独立外部宿主示例
 └── docs/
     ├── benchmark-results.md           # 本机真实基准测试输出报告（Table 1–7）
-    ├── v1.1.0-hybrid-benchmark.md     # v1.1.0 三模式与 CPU+GPU 混合调度本机实测基准报告
+    ├── v1.1.1-optimization-report.md  # v1.1.1 显存复用消除 33MP Vulkan OOM、CPU 加速与前后对比实测报告
+    ├── v1.1.0-hybrid-benchmark.md     # v1.1.0 三模式与 CPU+GPU 混合调度基线实测报告
     ├── p0-bottleneck-analysis.md      # P0 关键路径分段计时与瓶颈定位报告
     ├── p4-halide-evaluation.md        # P4 Halide 同口径评估与不接入决策报告
     ├── clean-build-verification.md    # P4 洁净克隆可复现构建验证记录
@@ -114,7 +117,7 @@ PortraitFlow/
 - **OpenCL GPU 后端**：**无需安装 OpenCL SDK**。引擎通过自包含最小 OpenCL 1.2 C ABI 头（`src/backend/opencl_loader.hpp`）在运行时动态加载系统 `OpenCL.dll`（Linux 下 `libOpenCL.so.1`），并实时编译内嵌 OpenCL C 内核。只要系统已安装支持 OpenCL 的显卡驱动（如 NVIDIA / AMD 驱动），即可直接启用 GPU 加速；也可通过 `-DPORTRAITFLOW_ENABLE_OPENCL=OFF` 在编译期关闭。
 - **Vulkan Compute 后端**：**无需本机预装完整 Vulkan SDK**。CMake 优先检测本机 `VulkanHeaders` / `VULKAN_SDK`，未找到时通过 `FetchContent` 自动拉取官方 `KhronosGroup/Vulkan-Headers`（`vulkan-sdk-1.4.341.0`）；着色器 GLSL 源码位于 `src/backend/shaders/*.comp`（共 11 个着色器，覆盖 P1.5 + P2 全算子与融合内核），仓库已附带由官方 `glslang 16.7.0`（`--target-env vulkan1.2 --spirv-val -O`）验证并打包的 SPIR-V 字节码头 `src/backend/shaders/vulkan_spv_shaders.hpp`。运行时通过 `src/backend/vulkan_loader.hpp` 动态加载系统 `vulkan-1.dll`（Linux 下 `libvulkan.so.1`），零 `vulkan-1.lib` 链接依赖；亦可通过 `-DPORTRAITFLOW_ENABLE_VULKAN=OFF` 关闭。
 - **图像解码与 CNN 人脸检测依赖（P2）**：**无需手动预装任何第三方开发库**。CMake 通过 `FetchContent` 自动拉取并静态编译 `stb`（PNG/JPEG/BMP/TGA）、`libtiff v4.7.1`、`LibRaw 0.22.3`（RAW / DNG 16-bit 显影）与 `ShiqiYu/libfacedetection`（纯 C++ CNN 人脸检测与 5 关键点定位）；构建完全自包含（可通过 `PORTRAITFLOW_ENABLE_LIBTIFF` / `LIBRAW` / `FACEDETECT` 选项开关）。
-- **色彩管理与 JSON 会话依赖（P3）**：CMake 通过 `FetchContent` 自动拉取并静态编译 `mm2/Little-CMS`（`lcms2.20` 静态库 `lcms2_static`，用于生成/解析/转换 sRGB 与 Display P3 ICC 配置文件，并嵌入/解析 PNG `iCCP`、JPEG `APP2`、TIFF `TIFFTAG_ICCPROFILE`）与 `nlohmann/json`（`v3.12.0`，用于非破坏性 JSON 编辑会话往返）。
+- **色彩管理与 JSON 会话依赖（P3）**：CMake 通过 `FetchContent` 自动拉取并静态编译 `mm2/Little-CMS`（`lcms2.20` 私有静态目标 `portraitflow_lcms2`，`cmake --install` 零第三方文件污染，用于生成/解析/转换 sRGB 与 Display P3 ICC 配置文件，并嵌入/解析 PNG `iCCP`、JPEG `APP2`、TIFF `TIFFTAG_ICCPROFILE`）与 `nlohmann/json`（`v3.12.0`，用于非破坏性 JSON 编辑会话往返）。
 
 > **本机验证环境说明**：本机未预装 MSVC / Windows SDK / Vulkan SDK，开发与实测使用了本机已有 `CMake 4.0.3`、`Ninja 1.12.1`（来自 `C:\Espressif\tools`），并临时下载便携版 `LLVM-MinGW (clang 23.1.7, x86_64-w64-windows-gnu UCRT)` 与官方 `glslang 16.7.0` 至会话临时目录完成编译、SPIR-V 校验与实测（未做系统安装、未改注册表、未放入本仓库）；GPU 实测通过系统已有 `OpenCL.dll` 与 `vulkan-1.dll` 运行在 `NVIDIA GeForce RTX 5060 Laptop GPU`（OpenCL 3.0 CUDA / Vulkan 1.4.329）上。
 
@@ -139,11 +142,11 @@ cmake --install build --prefix C:\opt\PortraitFlow
 ```
 
 构建与安装产物（`build/` 已被 `.gitignore` 忽略）：
-- **共享库 (`PortraitFlow::portraitflow`)**：MinGW 下为 `libPortraitFlow.dll` + `libPortraitFlow.dll.a`（MSVC 下为 `PortraitFlow.dll` + `PortraitFlow.lib`，Linux 下为 `libPortraitFlow.so.1.1.0`）
+- **共享库 (`PortraitFlow::portraitflow`)**：MinGW 下为 `libPortraitFlow.dll` + `libPortraitFlow.dll.a`（MSVC 下为 `PortraitFlow.dll` + `PortraitFlow.lib`，Linux 下为 `libPortraitFlow.so.1.1.1`）
 - **静态库 (`PortraitFlow::portraitflow_static` / `PortraitFlow::PortraitFlow`)**：`libPortraitFlowStatic.a`（MSVC 下为 `PortraitFlowStatic.lib`）
-- **安装导出文件**：`include/portraitflow/*.h(pp)`、`lib/cmake/PortraitFlow/PortraitFlowConfig*.cmake`、`lib/pkgconfig/portraitflow.pc`
+- **安装导出文件（零第三方污染）**：`include/portraitflow/*.h(pp)`、`lib/cmake/PortraitFlow/PortraitFlowConfig*.cmake`、`lib/pkgconfig/portraitflow.pc`
 - **测试与 CLI 可执行文件**：
-  - `portraitflow_tests.exe`：32 项核心引擎单元测试（含 `test_hybrid_execution.cpp`，CTest：`PortraitFlowUnitTests`）
+  - `portraitflow_tests.exe`：33 项核心引擎单元测试（含 `test_hybrid_execution.cpp` 与 `vram_budget_and_multistage_reuse`，CTest：`PortraitFlowUnitTests`）
   - `portraitflow_embed_tests.exe`：10 项链接共享库 `PortraitFlow::portraitflow` 的嵌入 C ABI / DLL / RAII / 三模式单元测试（CTest：`PortraitFlowEmbedTests`）
   - `portraitflow_bench.exe`：性能基准测试 CLI（含 `--hybrid-benchmark`）
   - `portraitflow_demo.exe`：非破坏性编辑演示 CLI（支持 `--mode` / `--hybrid-threshold`）
@@ -152,7 +155,7 @@ cmake --install build --prefix C:\opt\PortraitFlow
 ### 2.3 运行测试、演示与基准
 
 ```powershell
-# 1. 运行全部单元测试（CTest：32 + 10）
+# 1. 运行全部单元测试（CTest：33 + 10）
 ctest --test-dir build --output-on-failure -V
 
 # 2. 运行演示程序（支持 --mode auto|cpu|gpu|hybrid --hybrid-threshold <ms>）
@@ -243,22 +246,21 @@ cmake --build build-hybrid-host -j
   - **零拷贝直显路径（`ensure_host_output = false`）**：自动路由单 GPU（`0/135/135` tiles，`used_fallback=true`），避免 CPU 块经 PCIe 回传 VRAM。
   - **HYBRID 有效收益场景**：大画幅主机回读导出（4K `3840x2160` / 33MP `7008x4672`）的色彩链及 OpenCL+CPU 并发负载。
 
-### 4.2 v1.1.0 本机实测数据摘要（`docs/v1.1.0-hybrid-benchmark.md`）
+### 4.2 v1.1.1 本机实测数据摘要（`docs/v1.1.1-optimization-report.md`）
 
-以下实测数字均直接采自 `portraitflow_bench --hybrid-benchmark docs/v1.1.0-hybrid-benchmark.md`（硬件：`AMD Ryzen 9 7945HX` 32 逻辑线程 CPU + `NVIDIA GeForce RTX 5060 Laptop GPU`，`tile_size = 256`，3 次运行中位数，Warm-Source 稳态导出）：
+以下实测数字均直接采自 `portraitflow_bench --hybrid-benchmark --iters 3`（硬件：`AMD Ryzen 9 7945HX` 32 逻辑线程 CPU + `NVIDIA GeForce RTX 5060 Laptop GPU` 7899 MB `DEVICE_LOCAL`，`tile_size = 256`，3 次运行中位数，Warm-Source 稳态导出；与 `v1.1.0` 完整前后对比见 [docs/v1.1.1-optimization-report.md](docs/v1.1.1-optimization-report.md)）：
 
-| 负载与后端 | 分辨率 | CPU | 单 GPU | HYBRID (default) | HYBRID (forced `-1.0f`) | 实测结论 |
+| 负载与后端 | 分辨率 | CPU | 单 GPU | HYBRID (default) | HYBRID (forced `-1.0f`) | 实测结论（含相对 v1.1.0 变化） |
 | --- | --- | ---: | ---: | ---: | ---: | --- |
-| 3 项纹理链 (Vulkan) | `512x512` | 16.42 ms | 1.11 ms | **0.870 ms** (回退 `0/4/4`) | 2.70 ms (`1/3/4`) | 小图强拆反慢 2.4x，默认门控准确回退单 GPU |
-| 3 项纹理链 (Vulkan) | `1920x1280` | 65.17 ms | 8.45 ms | **8.88 ms** (回退 `0/40/40`) | 9.32 ms (`2/38/40`) | 1080p 级纹理 GPU 已极快，默认门控安全回退 |
-| 4 项色彩链 (Vulkan) | `3840x2160` | 41.79 ms | 21.25 ms | 21.12 ms (回退 `0/135/135`) | **20.36 ms** (`6/129/135`) | 4K 色彩强制并发提速至 GPU 的 **1.04x** / CPU 的 **2.05x** |
-| 3 项纹理链 (OpenCL) | `3840x2160` | 194.00 ms | 33.94 ms | 27.46 ms (回退 `0/135/135`) | **23.40 ms** (`3/132/135`) | OpenCL 4K 并发拆分提速至单 GPU 的 **1.45x** / CPU 的 **8.29x** |
-| 3 项纹理链 (OpenCL) | `7008x4672` | 779.57 ms | 109.15 ms | **101.55 ms** (`20/512/532`) | **100.39 ms** (`16/516/532`) | 33MP OpenCL 默认门控即自动激活并发，提速 **1.07x–1.09x** |
-| 4 项色彩链 (Vulkan) | `7008x4672` | 163.01 ms | 92.03 ms | 93.88 ms (`25/507/532`) | 94.69 ms (`21/511/532`) | 33MP 默认门控激活 CPU 协同（25 块由 CPU 并发分担） |
-| 10 项全算子未融合 (OpenCL) | `7008x4672` | 1603.94 ms | 1024.54 ms | 1204.53 ms (回退) | **959.51 ms** (`87/445/532`) | 33MP 重负载 CPU 分担 87 块，提速至单 GPU 的 **1.07x** |
-| 10 项全算子 `ensure_host=false` (Vulkan) | `3840x2160` | 427.47 ms | 149.38 ms | **144.29 ms** (回退 `0/135/135`) | **146.07 ms** (回退 `0/135/135`) | 即使强制 `-1.0f`，设备驻留直显仍严格单 GPU 不回传 |
-
-> 注：33MP (`7008x4672`) 未融合 10 项全算子在 Vulkan 上因中间全画幅显存需求超出设备内存触发 `VK_ERROR_OUT_OF_DEVICE_MEMORY`，开启算子融合（Fused）后 Vulkan 单 GPU（`597.38 ms`）与 OpenCL 单 GPU（`568.31 ms`）均可顺利完成；详见 [docs/v1.1.0-hybrid-benchmark.md](docs/v1.1.0-hybrid-benchmark.md)。
+| 3 项纹理链 (Vulkan) | `512x512` | **12.79 ms** | 1.05 ms | 1.31 ms (回退 `0/4/4`) | 1.98 ms (`1/3/4`) | CPU 提速 **1.28x**（原 16.42 ms）；小图默认门控准确回退单 GPU |
+| 10 项全算子 + 人脸分析 (Vulkan) | `512x512` | **61.99 ms** | 45.59 ms | **44.38 ms** (回退 `0/4/4`) | 47.60 ms (`1/3/4`) | 修复 `FaceAnalysis` 污染成本模型，小图不再误触发并发 |
+| 3 项纹理链 (Vulkan) | `1920x1280` | **52.92 ms** | 8.73 ms | **8.30 ms** (回退 `0/40/40`) | 8.53 ms (`2/38/40`) | CPU 提速 **1.23x**（原 65.17 ms），默认门控安全回退 |
+| 4 项色彩链 (Vulkan) | `3840x2160` | **39.80 ms** | 23.59 ms | 21.79 ms (回退 `0/135/135`) | **20.84 ms** (`5/130/135`) | 4K 色彩强制并发提速至单 GPU 的 **1.13x** / CPU 的 **1.91x** |
+| 3 项纹理链 (OpenCL) | `7008x4672` | **608.39 ms** | 102.47 ms | **87.37 ms** (`25/507/532`) | **86.89 ms** (`26/506/532`) | CPU 提速 **1.28x** 放大混合收益：默认门控即提速单 GPU **1.17x**（原 101.55 ms） |
+| 10 项全算子未融合 (Vulkan) | `7008x4672` | **1324.13 ms** | **618.02 ms** | **607.80 ms** (回退 `0/532/532`) | **680.83 ms** (`85/447/532`) | **彻底消除 v1.1.0 33MP Vulkan OOM**（Table 5 单 GPU `566.08 ms`；冷启 `729.56 ms`） |
+| 10 项全算子未融合 (OpenCL) | `7008x4672` | **1324.13 ms** | **579.67 ms** | **570.63 ms** (回退 `0/532/532`) | **626.80 ms** (`85/447/532`) | 显存预算复用消除 WDDM 换页，单 GPU **1.77x** / 默认 HYBRID **2.11x**（原 1024.54 / 1204.53 ms） |
+| 10 项全算子融合 (Vulkan) | `7008x4672` | **1110.68 ms** | **556.23 ms** | **548.02 ms** (回退 `0/532/532`) | **662.37 ms** (`82/450/532`) | CPU 提速 **1.20x**，强制 HYBRID 提速 **1.33x**（原 881.92 ms），冷启强制 HYBRID **1.52x** |
+| 10 项全算子 `ensure_host=false` (Vulkan) | `3840x2160` | **331.85 ms** | 155.63 ms | **150.92 ms** (回退 `0/135/135`) | **153.61 ms** (回退 `0/135/135`) | 设备驻留直显严格单 GPU 不回传 |
 
 ---
 
@@ -316,6 +318,7 @@ P3 优化与实测亮点（预览 `1920x1280` / 33MP 导出 / 批量队列）：
 | **P4** | 洁净目录独立克隆复现构建验收 | **已完成** | 在全新克隆目录按本 README 命令执行零预装拉取与构建：Configure `55.68 s`、Build `12.59 s`、`CTest 28/28` PASS（`2.72 s`）、无私有路径/无额外 DLL 依赖，详情见 [docs/clean-build-verification.md](docs/clean-build-verification.md)。 |
 | **v1.0.1** | 可嵌入 C11 ABI / C++17 RAII / 分发封装 | **已完成** | 新增纯 C11 `c_api.h`（27 个 `PF_API` 导出符号）、零内部依赖 `embed.hpp`、每上下文 `pf_allocator_t` / `pf_log_fn` / `pf_progress_fn` 注入、`PORTRAITFLOW_BUILD_SHARED=ON` 双产物与 `find_package(PortraitFlow 1.0)` / `portraitflow.pc`、`examples/minimal-host/` 与 `tests/test_embed_api.cpp`，详情见 [EMBEDDING.md](EMBEDDING.md) 与 [CHANGELOG.md](CHANGELOG.md)。 |
 | **v1.1.0** | 三模式执行（`CPU`/`GPU`/`HYBRID`/`AUTO`）与成本感知混合动态调度 | **已完成** | 新增 `ExecutionMode` / `pf_execution_mode_t`（30 个 `PF_API` 入口，向后兼容 `v1.0.1` `struct_size` 与 `ABI 1`）、`HybridExecutor` 动态原子队列 + Straggler Tail-Guard、`HybridCostModel`（算子画像先验 + EMA 自适应校准 + `1.5 ms` 默认门限 + `ensure_host_output=false` 单 GPU 规则）、双端驻留增量缓存协调、CLI `--mode`/`--hybrid-threshold`、`examples/hybrid-host/`、`test_hybrid_execution.cpp`（32/32 单测 + 10/10 嵌入测试）及 [docs/v1.1.0-hybrid-benchmark.md](docs/v1.1.0-hybrid-benchmark.md)。 |
+| **v1.1.1** | 显存预算复用（消除 33MP Vulkan OOM）、CPU 热算子加速、纯净安装与 CI | **已完成** | 实现 `device_memory_budget_bytes()` + 引用计数死缓存显存复用 + Hybrid 阶段缓冲 ping-pong 槽复用 + Vulkan WAR/RAW/WAW 屏障与 OOM 降级回退，彻底消除 33MP 未融合 10 项全算子 Vulkan OOM 且使 OpenCL 33MP 提速 **1.77x–2.11x**；优化 CPU `frequency_split` / `skin_smoothing` / `warp_bicubic` 提速 **1.20x–1.29x**（`< 1e-4` 一致性）；修复 `HybridCostModel` `FaceAnalysis` 计时污染；私有化 `portraitflow_lcms2` 实现零第三方文件泄露的纯净 `cmake --install`；新增 `vram_budget_and_multistage_reuse` 单测（33/33 + 10/10）、`.gitattributes`、GitHub Actions CI 与 [docs/v1.1.1-optimization-report.md](docs/v1.1.1-optimization-report.md)。 |
 
 > **待外部条件说明（诚实边界）**：
 > - **朋友现有软件宿主集成**（P3 零拷贝画布呈现）：引擎已实现 UI 完全解耦与设备驻留，实际嵌入式接入需对方提供 **宿主工程源码或插件/渲染接口定义（Qt Widget/Quick / OpenGL / Vulkan Swapchain 句柄传递规范）**。

@@ -350,6 +350,22 @@ struct VulkanPoolState {
         VkDeviceMemory memory = VK_NULL_HANDLE;
         res = ctx->loader.vkAllocateMemory(ctx->device, &alloc_info, nullptr, &memory);
         if (res != VK_SUCCESS || memory == VK_NULL_HANDLE) {
+            // Evict idle pooled buffers of other sizes and retry DEVICE_LOCAL first.
+            clear_free();
+            res = ctx->loader.vkAllocateMemory(ctx->device, &alloc_info, nullptr, &memory);
+        }
+        if (res != VK_SUCCESS || memory == VK_NULL_HANDLE) {
+            // Graceful fallback to shared HOST_VISIBLE | HOST_COHERENT heap if dedicated VRAM is full.
+            const uint32_t fallback_type = ctx->find_memory_type(
+                mem_req.memoryTypeBits,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            if (fallback_type != UINT32_MAX && fallback_type != mem_type) {
+                alloc_info.memoryTypeIndex = fallback_type;
+                res = ctx->loader.vkAllocateMemory(ctx->device, &alloc_info, nullptr, &memory);
+            }
+        }
+        if (res != VK_SUCCESS || memory == VK_NULL_HANDLE) {
             ctx->loader.vkDestroyBuffer(ctx->device, buffer, nullptr);
             throw std::runtime_error(std::string("Vulkan vkAllocateMemory failed: ") +
                                      vk::vk_result_name(res));
@@ -541,6 +557,10 @@ public:
 
     MemoryStats device_memory_stats() const override {
         return pool_ ? pool_->get_stats() : MemoryStats{};
+    }
+
+    uint64_t device_memory_budget_bytes() const override {
+        return device_local_bytes_;
     }
 
     TransferStats transfer_stats() const override {
@@ -1533,6 +1553,7 @@ private:
         }
 
         pool_ = std::make_shared<VulkanPoolState>(ctx_);
+        device_local_bytes_ = chosen.device_local_bytes;
 
         const uint32_t ver_major = VK_API_VERSION_MAJOR(chosen.props.apiVersion);
         const uint32_t ver_minor = VK_API_VERSION_MINOR(chosen.props.apiVersion);
@@ -2374,7 +2395,7 @@ private:
         if (has_dispatched_in_batch_) {
             VkMemoryBarrier barrier{};
             barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-            barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            barrier.srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
             barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
             ctx_->loader.vkCmdPipelineBarrier(
                 compute_cmd_,
@@ -2410,6 +2431,7 @@ private:
     bool timestamp_enabled_ = false;
     uint32_t timestamp_valid_bits_ = 0;
     float timestamp_period_ns_ = 0.0f;
+    uint64_t device_local_bytes_ = 0;
     std::string device_info_ = "Unavailable";
     std::string unavailability_reason_;
 

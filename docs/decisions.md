@@ -69,3 +69,21 @@
    - **决策**：
      - 当色彩算子绑定了显式 `"mask"` 端口时，选区外（`mask == 0`）严格保持零修改，内部由 `skin_protect` 调节对非肤色区域的保护；auto preset 下 `Brightening` 默认不绑定 `skin_mask` 以保留全画幅阴影提亮能力，同时保留 `"mask"` 端口供外部区域精调；
      - `ExecuteOptions::enable_fusion` 默认保持 `false` 以保留交互滑块级细粒度增量缓存命中（逐节点精确失效），在批量/多效果非交互场景可通过 `enable_fusion = true` 自动将连续无蒙版频率算子（含可选 `FrequencyMerge`）和连续色彩算子分别融合为单 Kernel Dispatch。
+
+---
+
+## Stage P3 决策（2026-12-07）
+
+1. **静态 `Little-CMS (lcms2 2.20)` 色彩管理 + PNG/JPEG/TIFF 原生 ICC 嵌入选型**
+   - **决策**：通过 CMake `FetchContent` 拉取 `mm2/Little-CMS`（`lcms2.20`）并链接静态目标 `lcms2_static`（不依赖动态 `liblcms2.dll`），所有图内运算严格保持在 `LinearSRGB` 浮点空间；编码端利用 `stb_image_write` 内置的 `stbi_zlib_compress`（PNG `iCCP` 块）及标准 JPEG `APP2 ICC_PROFILE` 分段、TIFF `TIFFTAG_ICCPROFILE` 完成真实 ICC 读写。
+   - **原因**：保证朋友拉取仓库后无需额外安装 `libpng`/`libjpeg`/`liblcms2` 系统包即可获得完整端到端 Display P3 / sRGB ICC 工作流。
+
+2. **纯内部 `nlohmann/json` 会话持久化边界**
+   - **决策**：仅在 `src/session/session_io.cpp` 私有包含 `<nlohmann/json.hpp>`，公共头文件 `include/portraitflow/session_io.hpp` 仅暴露纯 C++17 类型，保存全部节点参数、开关、色彩空间与显式关键点。
+
+3. **`HostBufferPool::ensure_host_backing` 消除 P0 33MP 裸分配开销**
+   - **背景**：P0/P2 数据表明，GPU 路径下最终输出缓冲默认 `DeviceOnly`，在 `ensure_host()` 时才调用 `_aligned_malloc`（33MP ~500 MB），引发 `~17–28 ms` 的 OS 页分配与缺页清零 `Overhead`。
+   - **决策**：新增 `ImageBuffer::attach_host_memory` 与 `HostBufferPool::ensure_host_backing`，在图执行读回前优先从 `host_pool` 挂载预提交主机缓冲块；实测 33MP 稳态 `graph_overhead_ms` 在 OpenCL 上降至 `1.60 ms`、Vulkan 上降至 `0.122 ms`。
+
+4. **L1/L2/L3 多级缓存（Spec 4.3 依赖版本化）与优先级抢占调度器**
+   - **决策**：上游曝光（`Brightening`）与几何形变通过 `invalidate_upstream_dependency` 递增 `upstream_revision` 并清空对应 L2 分析缓存，同时 L3 slot 记录最新修订号主动拒绝过期读写（`l3_stale_rejects`），而下游美颜调整（磨皮/质感/水润/肤色/美白/红润）完整保留 L1 与 L2；`AsyncTaskScheduler` 对 `InteractivePreview > Thumbnail > BatchExport` 实施严格优先级队列 + `supersede_key` 拖拽覆盖取消。

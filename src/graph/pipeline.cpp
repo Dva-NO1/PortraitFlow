@@ -431,8 +431,22 @@ PortraitSession::PortraitSession(ConstImagePtr full_res_source,
                                  float split_sigma,
                                  bool with_face_analysis)
     : full_source_(std::move(full_res_source)),
+      split_sigma_(split_sigma),
+      with_face_analysis_(with_face_analysis),
       pipeline_(build_portrait_pipeline(
           full_source_, effects, shared_basis, split_sigma, with_face_analysis)) {}
+
+void PortraitSession::set_full_source(ConstImagePtr source) {
+    full_source_ = std::move(source);
+    cached_preview_source_.reset();
+    cached_preview_w_ = 0;
+    cached_preview_h_ = 0;
+    using_preview_source_ = false;
+    if (auto src_node = std::dynamic_pointer_cast<SourceNode>(pipeline_.graph.get_node(pipeline_.source_id))) {
+        src_node->set_image(full_source_);
+        pipeline_.graph.invalidate_node(pipeline_.source_id);
+    }
+}
 
 bool PortraitSession::set_effect_param(size_t effect_index, const std::string& key, ParamValue value) {
     if (effect_index >= pipeline_.effect_ids.size()) {

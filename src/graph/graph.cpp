@@ -120,6 +120,16 @@ std::shared_ptr<Node> ComputeGraph::get_node(NodeId id) const {
     return it == nodes_.end() ? nullptr : it->second;
 }
 
+std::vector<NodeId> ComputeGraph::node_ids() const {
+    std::vector<NodeId> ids;
+    ids.reserve(nodes_.size());
+    for (const auto& kv : nodes_) {
+        ids.push_back(kv.first);
+    }
+    std::sort(ids.begin(), ids.end());
+    return ids;
+}
+
 bool ComputeGraph::would_create_cycle(NodeId src_node, NodeId dst_node) const {
     if (src_node == dst_node) {
         return true;
@@ -959,6 +969,9 @@ ConstImagePtr ComputeGraph::execute(NodeId output_node,
 
     ConstImagePtr result = cached_output(output_node, output_port);
     if (result && opts.ensure_host_output) {
+        if (!result->has_host_memory()) {
+            host_pool.ensure_host_backing(*result);
+        }
         if (opts.roi.empty()) {
             backend.ensure_host(*result);
         } else {

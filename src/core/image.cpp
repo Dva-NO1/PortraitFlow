@@ -109,4 +109,21 @@ float* ImageBuffer::allocate_host_memory() const {
     return host_data_;
 }
 
+bool ImageBuffer::attach_host_memory(float* host_ptr,
+                                     size_t capacity_floats,
+                                     HostReleaser releaser) const {
+    if (host_data_ != nullptr || host_ptr == nullptr) {
+        return false;
+    }
+    const size_t needed = float_count();
+    if (capacity_floats < needed) {
+        return false;
+    }
+    host_data_ = host_ptr;
+    capacity_floats_ = capacity_floats;
+    host_releaser_ = std::move(releaser);
+    owns_raw_host_ = false;
+    return true;
+}
+
 }  // namespace portraitflow

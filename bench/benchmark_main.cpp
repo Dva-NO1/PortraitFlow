@@ -1,14 +1,19 @@
 #include "portraitflow/backend.hpp"
+#include "portraitflow/cache.hpp"
+#include "portraitflow/color_management.hpp"
 #include "portraitflow/graph.hpp"
 #include "portraitflow/image.hpp"
 #include "portraitflow/image_utils.hpp"
+#include "portraitflow/io.hpp"
 #include "portraitflow/operators.hpp"
 #include "portraitflow/pipeline.hpp"
+#include "portraitflow/scheduler.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <exception>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -737,6 +742,118 @@ std::vector<FusionRow> benchmark_fusion(ComputeBackend& backend,
     return rows;
 }
 
+struct BatchWatermarkRow {
+    std::string backend_name;
+    size_t items = 0;
+    double wall_ms = 0.0;
+    double throughput_ips = 0.0;
+    double host_peak_mb = 0.0;
+    double host_hit_pct = 0.0;
+    double device_peak_mb = 0.0;
+    double device_hit_pct = 0.0;
+    uint64_t l1_hits = 0;
+    uint64_t l2_hits = 0;
+    double interactive_mean_ms = 0.0;
+    double interactive_max_ms = 0.0;
+    uint64_t preemptions = 0;
+};
+
+BatchWatermarkRow benchmark_batch_and_watermarks(ComputeBackend& backend, int32_t tile_size) {
+    namespace fs = std::filesystem;
+    BatchWatermarkRow row;
+    row.backend_name = backend.name();
+    constexpr size_t kBatchCount = 12;
+    constexpr int32_t kW = 1280;
+    constexpr int32_t kH = 854;
+    row.items = kBatchCount;
+
+    const fs::path tmp_dir = fs::temp_directory_path() / "portraitflow_bench_batch_p3";
+    std::error_code ec;
+    fs::remove_all(tmp_dir, ec);
+    fs::create_directories(tmp_dir, ec);
+
+    struct DirGuard {
+        fs::path d;
+        ~DirGuard() {
+            std::error_code e;
+            fs::remove_all(d, e);
+        }
+    } guard{tmp_dir};
+
+    auto sample_src = generate_detectable_synthetic_portrait(kW, kH, 42);
+    std::vector<BatchItemSpec> items;
+    items.reserve(kBatchCount);
+    for (size_t i = 0; i < kBatchCount; ++i) {
+        BatchItemSpec it;
+        it.input_path = (tmp_dir / ("src_" + std::to_string(i) + ".png")).string();
+        it.output_path = (tmp_dir / ("dst_" + std::to_string(i) + ".jpg")).string();
+        save_image_file(it.input_path, *sample_src, ColorSpace::SRGB);
+        items.push_back(it);
+    }
+
+    const auto specs10 = make_p2_effect_specs(10);
+    MultiLevelCache cache;
+    AsyncTaskScheduler sched(2);
+
+    // Run foreground InteractivePreview probes alongside the BatchExport run on a shared scheduler.
+    // Separate thread injects 4 high-priority preview ticks across the first 120ms so preemption is measured.
+    std::vector<double> preview_latencies;
+    std::mutex lat_m;
+    std::atomic<bool> batch_done{false};
+    auto preview_src_img = resize_bilinear_cpu(*sample_src, 640, 427);
+    HostBufferPool fg_pool;
+
+    std::thread fg_injector([&]() {
+        for (int p = 0; p < 4 && !batch_done.load(); ++p) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            const auto t0 = std::chrono::steady_clock::now();
+            auto fut_pair = sched.submit(TaskPriority::InteractivePreview, [&](const CancellationToken&) {
+                PortraitSession sess(preview_src_img, make_p2_effect_specs(3), true, 4.0f, false);
+                sess.set_effect_param(1, "warmth", 0.15f + 0.04f * static_cast<float>(p));
+                sess.render_export(backend, fg_pool, tile_size, true, nullptr, false);
+            });
+            fut_pair.first.wait();
+            const double ms = std::chrono::duration<double, std::milli>(
+                                  std::chrono::steady_clock::now() - t0)
+                                  .count();
+            std::lock_guard<std::mutex> lk(lat_m);
+            preview_latencies.push_back(ms);
+        }
+    });
+
+    const BatchReport rep = BatchProcessor::run_batch(
+        items, specs10, backend, cache, &sched, ColorSpace::DisplayP3, true, true, tile_size, 2, true);
+    batch_done.store(true);
+    fg_injector.join();
+    sched.wait_all();
+
+    const SchedulerStats sst = sched.stats();
+    row.wall_ms = rep.total_wall_ms;
+    row.throughput_ips =
+        (rep.total_wall_ms > 1e-6) ? (static_cast<double>(rep.succeeded) * 1000.0 / rep.total_wall_ms) : 0.0;
+    row.host_peak_mb = bytes_to_mb(rep.peak_host_pool_bytes);
+    row.host_hit_pct = rep.host_pool_hit_rate * 100.0;
+    row.device_peak_mb = bytes_to_mb(rep.peak_device_pool_bytes);
+    row.device_hit_pct = rep.device_pool_hit_rate * 100.0;
+    row.l1_hits = rep.l1_prefetch_hits;
+    row.l2_hits = rep.l2_prefetch_hits;
+    row.preemptions = sst.high_priority_preemptions;
+    if (!preview_latencies.empty()) {
+        double sum = 0.0;
+        double mx = 0.0;
+        for (double v : preview_latencies) {
+            sum += v;
+            if (v > mx) mx = v;
+        }
+        row.interactive_mean_ms = sum / static_cast<double>(preview_latencies.size());
+        row.interactive_max_ms = mx;
+    }
+
+    backend.clear_pool();
+    fg_pool.clear();
+    return row;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -872,6 +989,12 @@ int main(int argc, char** argv) {
     for (ComputeBackend* backend : active_backends) {
         auto frows = benchmark_fusion(*backend, preview_src, cfg.tile_size, cfg.iters);
         fusion_results.insert(fusion_results.end(), frows.begin(), frows.end());
+    }
+
+    // === Table 7: P3 Batch Processing, L1/L2 Prefetch, Preemption & Resource Watermarks ===
+    std::vector<BatchWatermarkRow> batch_results;
+    for (ComputeBackend* backend : active_backends) {
+        batch_results.push_back(benchmark_batch_and_watermarks(*backend, cfg.tile_size));
     }
 
     // === Format Markdown Report ===
@@ -1033,6 +1156,19 @@ int main(int argc, char** argv) {
         md << "| " << f.backend_name << " | " << f.workload << " | " << f.fused_passes << " / " << f.nodes_fused
            << " | " << fmt_ms(f.unfused_ms) << " | " << fmt_ms(f.fused_ms) << " | " << fmt_num(f.speedup, 2)
            << "x | " << fmt_num(f.saved_pct, 1) << "% |\n";
+    }
+    md << "\n";
+
+    md << "## Table 7 — P3 Batch Queue, L1/L2 Prefetch, Preemption & Memory Watermarks (12x 1280x854 10-Op + DisplayP3 ICC)\n\n"
+       << "| Backend | Wall (ms) | Throughput (img/s) | Host Pool (Peak / Hit%) | Device Pool (Peak / Hit%) | "
+       << "Prefetch Hits (L1 / L2) | Concurrent Interactive Mean / Max (ms) | Preemptions |\n"
+       << "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n";
+    for (const auto& b : batch_results) {
+        md << "| " << b.backend_name << " | " << fmt_ms(b.wall_ms) << " | " << fmt_num(b.throughput_ips, 2) << " | "
+           << fmt_num(b.host_peak_mb, 1) << " MB / " << fmt_num(b.host_hit_pct, 1) << "% | "
+           << fmt_num(b.device_peak_mb, 1) << " MB / " << fmt_num(b.device_hit_pct, 1) << "% | "
+           << b.l1_hits << " / " << b.l2_hits << " | " << fmt_ms(b.interactive_mean_ms) << " / "
+           << fmt_ms(b.interactive_max_ms) << " | " << b.preemptions << " |\n";
     }
     md << "\n";
 

@@ -41,6 +41,12 @@ void test_p2_operator_fusion_parity();
 void test_p2_image_io_and_raw_dng();
 void test_p2_cnn_face_detection_and_end_to_end();
 
+// tests/test_p3_pipeline.cpp
+void test_p3_json_session_roundtrip();
+void test_p3_color_management_and_icc_roundtrip();
+void test_p3_multi_level_cache_and_invalidation();
+void test_p3_priority_async_scheduler_and_batch_pool_watermarks();
+
 }  // namespace portraitflow_tests
 
 int main() {
@@ -102,6 +108,15 @@ int main() {
          &portraitflow_tests::test_p2_image_io_and_raw_dng},
         {"p2_full/cnn_face_detection_and_end_to_end",
          &portraitflow_tests::test_p2_cnn_face_detection_and_end_to_end},
+
+        {"p3_pipeline/json_session_roundtrip",
+         &portraitflow_tests::test_p3_json_session_roundtrip},
+        {"p3_pipeline/color_management_and_icc_roundtrip",
+         &portraitflow_tests::test_p3_color_management_and_icc_roundtrip},
+        {"p3_pipeline/multi_level_cache_and_invalidation",
+         &portraitflow_tests::test_p3_multi_level_cache_and_invalidation},
+        {"p3_pipeline/priority_async_scheduler_and_batch_pool_watermarks",
+         &portraitflow_tests::test_p3_priority_async_scheduler_and_batch_pool_watermarks},
     };
 
     std::cout << "=== PortraitFlow Unit Test Suite (" << tests.size() << " tests) ===\n";

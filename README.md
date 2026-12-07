@@ -34,6 +34,10 @@ flowchart TD
     BACKEND --> OCL["OpenCL GPU 后端（动态加载 OpenCL.dll，已实测）"]
     BACKEND --> VK["Vulkan Compute 后端（动态加载 vulkan-1.dll + SPIR-V，已实测）"]
     IO["基础数据准备层：stb / libtiff / LibRaw RAW / libfacedetection CNN"] --> GRAPH
+    CACHE["MultiLevelCache：L1 解码 / L2 分析蒙版 / L3 渲染与依赖版本校验"] -.-> GRAPH
+    SCHED["AsyncTaskScheduler：InteractivePreview > Thumbnail > BatchExport + 预加载"] --> GRAPH
+    MERGE --> ICC["ColorManager (LittleCMS)：Linear sRGB / sRGB / Display P3 + ICC 嵌入导出"]
+    GRAPH <--> JSON["JSON 无损会话序列化（nlohmann/json）"]
 ```
 
 ### 1.2 核心设计要点
@@ -60,19 +64,26 @@ PortraitFlow/
 │   ├── backend.hpp                    # ComputeBackend 后端抽象接口与参数定义
 │   ├── graph.hpp                      # Node、ComputeGraph（DAG、脏传播、缓存、算子融合、执行）
 │   ├── operators.hpp                  # Source / 纹理 / 色彩 / 几何形变节点（全接入 DAG）
-│   ├── io.hpp                         # 统一图像解码/编码（JPEG/PNG/BMP/TGA/PPM/TIFF/LibRaw）
+│   ├── io.hpp                         # 统一图像解码/编码（JPEG/PNG/BMP/TGA/PPM/TIFF/LibRaw + ICC）
 │   ├── face_analysis.hpp              # CNN 人脸与关键点检测、语义蒙版生成与合成数据器
+│   ├── color_management.hpp           # LittleCMS 线性/sRGB/Display P3 色彩管理与 ICC 导出
+│   ├── session_io.hpp                 # 非破坏性 JSON 会话保存/还原
+│   ├── cache.hpp                      # L1/L2/L3 多级缓存与 Spec 4.3 上游依赖失效策略
+│   ├── scheduler.hpp                  # 优先级异步任务调度器与 BatchProcessor
 │   └── pipeline.hpp                   # 管线构建器（P1.5/P2 预设）与 PortraitSession
 ├── src/
-│   ├── core/                          # 图像缓冲、内存池、线程池、图像工具
+│   ├── core/                          # 图像缓冲（含池化读回）、内存池、线程池、图像工具
 │   ├── graph/                         # DAG 调度、算子融合、分块器、管线会话
-│   ├── io/                            # stb_image / libtiff / LibRaw 解码与测试 DNG 生成
+│   ├── io/                            # stb / libtiff / LibRaw 解码、PNG/JPEG/TIFF ICC 嵌入读取
 │   ├── analysis/                      # libfacedetection CNN 人脸与语义蒙版
+│   ├── color/                         # ColorManager（LittleCMS ICC 创建/识别/转换）
+│   ├── session/                       # nlohmann/json 会话序列化与反序列化
+│   ├── runtime/                       # MultiLevelCache (L1/L2/L3) 与 AsyncTaskScheduler / BatchProcessor
 │   ├── backend/                       # CPU、OpenCL、Vulkan（11 个 GLSL/SPIR-V 着色器）、工厂
 │   └── operators/                     # 纹理（磨皮/质感/水润）、色彩（4项）、几何形变（3项）
-├── tests/                             # 自包含单元测试套件（24 项测试，接入 CTest）
-├── bench/                             # 按 ENGINE-SPEC 5.1 口径的 CLI 基准程序
-├── examples/                          # 非破坏性编辑演示 CLI
+├── tests/                             # 自包含单元测试套件（28 项测试，接入 CTest）
+├── bench/                             # 按 ENGINE-SPEC 5.1 口径的 CLI 基准程序（Table 1–7）
+├── examples/                          # demo_main 交互演示 CLI + batch_main 批量与并发抢占 CLI
 └── docs/
     ├── benchmark-results.md           # 本机真实基准测试输出报告（含 P0 分段关键路径表）
     ├── p0-bottleneck-analysis.md      # P0 关键路径分段计时与瓶颈定位报告
@@ -89,6 +100,7 @@ PortraitFlow/
 - **OpenCL GPU 后端**：**无需安装 OpenCL SDK**。引擎通过自包含最小 OpenCL 1.2 C ABI 头（`src/backend/opencl_loader.hpp`）在运行时动态加载系统 `OpenCL.dll`（Linux 下 `libOpenCL.so.1`），并实时编译内嵌 OpenCL C 内核。只要系统已安装支持 OpenCL 的显卡驱动（如 NVIDIA / AMD 驱动），即可直接启用 GPU 加速；也可通过 `-DPORTRAITFLOW_ENABLE_OPENCL=OFF` 在编译期关闭。
 - **Vulkan Compute 后端**：**无需本机预装完整 Vulkan SDK**。CMake 优先检测本机 `VulkanHeaders` / `VULKAN_SDK`，未找到时通过 `FetchContent` 自动拉取官方 `KhronosGroup/Vulkan-Headers`（`vulkan-sdk-1.4.341.0`）；着色器 GLSL 源码位于 `src/backend/shaders/*.comp`（共 11 个着色器，覆盖 P1.5 + P2 全算子与融合内核），仓库已附带由官方 `glslang 16.7.0`（`--target-env vulkan1.2 --spirv-val -O`）验证并打包的 SPIR-V 字节码头 `src/backend/shaders/vulkan_spv_shaders.hpp`。运行时通过 `src/backend/vulkan_loader.hpp` 动态加载系统 `vulkan-1.dll`（Linux 下 `libvulkan.so.1`），零 `vulkan-1.lib` 链接依赖；亦可通过 `-DPORTRAITFLOW_ENABLE_VULKAN=OFF` 关闭。
 - **图像解码与 CNN 人脸检测依赖（P2）**：**无需手动预装任何第三方开发库**。CMake 通过 `FetchContent` 自动拉取并静态编译 `stb`（PNG/JPEG/BMP/TGA）、`libtiff v4.7.1`、`LibRaw 0.22.3`（RAW / DNG 16-bit 显影）与 `ShiqiYu/libfacedetection`（纯 C++ CNN 人脸检测与 5 关键点定位）；构建完全自包含（可通过 `PORTRAITFLOW_ENABLE_LIBTIFF` / `LIBRAW` / `FACEDETECT` 选项开关）。
+- **色彩管理与 JSON 会话依赖（P3）**：CMake 通过 `FetchContent` 自动拉取并静态编译 `mm2/Little-CMS`（`lcms2.20` 静态库 `lcms2_static`，用于生成/解析/转换 sRGB 与 Display P3 ICC 配置文件，并嵌入/解析 PNG `iCCP`、JPEG `APP2`、TIFF `TIFFTAG_ICCPROFILE`）与 `nlohmann/json`（`v3.12.0`，用于非破坏性 JSON 编辑会话往返）。
 
 > **本机验证环境说明**：本机未预装 MSVC / Windows SDK / Vulkan SDK，开发与实测使用了本机已有 `CMake 4.0.3`、`Ninja 1.12.1`（来自 `C:\Espressif\tools`），并临时下载便携版 `LLVM-MinGW (clang 23.1.7, x86_64-w64-windows-gnu UCRT)` 与官方 `glslang 16.7.0` 至会话临时目录完成编译、SPIR-V 校验与实测（未做系统安装、未改注册表、未放入本仓库）；GPU 实测通过系统已有 `OpenCL.dll` 与 `vulkan-1.dll` 运行在 `NVIDIA GeForce RTX 5060 Laptop GPU`（OpenCL 3.0 CUDA / Vulkan 1.4.329）上。
 
@@ -113,6 +125,7 @@ cmake --build build -j
 - `portraitflow_tests.exe`：单元测试可执行文件
 - `portraitflow_bench.exe`：性能基准测试 CLI
 - `portraitflow_demo.exe`：非破坏性编辑演示 CLI
+- `portraitflow_batch.exe`：多图批量队列、后台预加载与并发抢占 CLI
 
 ### 2.3 运行测试、演示与基准
 
@@ -123,7 +136,10 @@ ctest --test-dir build --output-on-failure -V
 # 2. 运行演示程序（默认不产生任何本地文件；可加 --out-ppm output.ppm 导出预览图）
 .\build\portraitflow_demo.exe
 
-# 3. 运行完整基准测试（默认同时跑 CPU / OpenCL / Vulkan，打印表格并可写入 Markdown）
+# 3. 运行批量队列与并发交互抢占演示 CLI
+.\build\portraitflow_batch.exe --count 6 --backend vulkan --prefetch 2 --inject-previews 3
+
+# 4. 运行完整基准测试（默认同时跑 CPU / OpenCL / Vulkan，打印表格并可写入 Markdown）
 .\build\portraitflow_bench.exe --output docs/benchmark-results.md
 
 # 基准程序常用参数
@@ -148,20 +164,21 @@ ctest --test-dir build --output-on-failure -V
 
 | 场景 | CPU (32 线程) | OpenCL GPU (含 D2H / 驻留) | Vulkan GPU (含 D2H / 驻留) |
 | --- | ---: | ---: | ---: |
-| 预览档 `1920x1280` 首次冷缓存 | 250.59 ms | 26.75 ms / — | 27.81 ms / — |
-| 预览档 `1920x1280` 热缓存命中 | 0.018 ms | 0.021 ms / — | 0.022 ms / — |
-| 预览档 `1920x1280` 稳态全量重算 | 262.66 ms | 13.80 ms / **7.34 ms** | 13.43 ms / **3.56 ms** |
-| 预览档 `1920x1280` 仅调末节点增量重算 | 19.21 ms | 7.90 ms / **1.20 ms** | 8.83 ms / **0.442 ms** |
-| 100% 原像素 ROI `1280x720`（33MP 图）稳态 | 124.65 ms | 11.84 ms / **3.41 ms** | 13.01 ms / **4.09 ms** |
-| 100% 原像素 ROI 增量末节点 | 9.63 ms | 6.53 ms / **0.468 ms** | 7.51 ms / **0.158 ms** |
-| 33MP 全尺寸导出 `7008x4672` 首次冷缓存 | 3190.43 ms | 320.09 ms / — | 291.04 ms / — |
-| 33MP 全尺寸导出稳态全量重算 | 3014.52 ms | 202.85 ms / **118.43 ms** | 212.08 ms / **80.71 ms** |
+| 预览档 `1920x1280` 首次冷缓存 | 281.29 ms | 22.96 ms / — | 26.70 ms / — |
+| 预览档 `1920x1280` 热缓存命中 | 0.020 ms | 0.028 ms / — | 0.019 ms / — |
+| 预览档 `1920x1280` 稳态全量重算 | 256.49 ms | 10.96 ms / **4.80 ms** | 9.52 ms / **2.92 ms** |
+| 预览档 `1920x1280` 仅调末节点增量重算 | 18.11 ms | 4.02 ms / **1.03 ms** | 6.01 ms / **0.577 ms** |
+| 100% 原像素 ROI `1280x720`（33MP 图）稳态 | 127.02 ms | 9.07 ms / **2.25 ms** | 7.85 ms / **1.12 ms** |
+| 100% 原像素 ROI 增量末节点 | 9.38 ms | 1.62 ms / **0.525 ms** | 3.03 ms / **0.164 ms** |
+| 33MP 全尺寸导出 `7008x4672` 首次冷缓存 | 3014.41 ms | 257.81 ms / — | 286.04 ms / — |
+| 33MP 全尺寸导出稳态全量重算 | 2832.38 ms | 135.72 ms / **62.43 ms** | 140.21 ms / **45.71 ms** |
 
-多效果共享收益、增量重算与算子融合实测（预览档 `1920x1280`）：
-- **共享频率基收益（15 项 P2 全算子混合叠加）**：CPU 从 `921.28 ms` 降至 `605.60 ms`（**1.52x，节省 34.3%**）；OpenCL 从 `35.31 ms` 降至 `25.13 ms`（**1.40x，节省 28.8%**，`9..15` 边际 `1.04 ms/eff`）；Vulkan 从 `22.37 ms` 降至 `17.13 ms`（**1.31x，节省 23.4%**，`9..15` 边际仅 `0.588 ms/eff`）。
-- **算子融合收益（`enable_fusion=true` vs `false`，8 项连续像素算子 2 次融合派发 `9` 节点）**：OpenCL GPU 驻留 `11.79 ms -> 3.54 ms`（**3.33x，节省 70.0%**，含 D2H `1.86x`）；Vulkan GPU 驻留 `4.79 ms -> 1.79 ms`（**2.67x，节省 62.6%**，含 D2H `1.33x`）。10 项全不同 P2 管线融合 7 个节点：OpenCL 驻留 **1.74x**（`8.12 ms`），Vulkan 驻留 **1.52x**（`3.57 ms`）。
-- **增量重算收益（15 项仅改末节点 `Brightening_2`，执行 `1 / 18` 节点）**：CPU **28.81x**（`19.57 ms` vs `563.83 ms`）；OpenCL GPU 驻留 **18.19x**（`1.16 ms` vs `21.04 ms`）；Vulkan GPU 驻留 **19.20x**（`0.375 ms` vs `7.20 ms`）。
-- **三后端一致性**：CPU / OpenCL / Vulkan 全 10 项 P2 算子及融合路径均通过单元一致性验收，GPU 资源池 5-Effect 串联满足 `ensure_host_output=true` 仅 1 次 D2H、`ensure_host_output=false` 零 D2H。
+P3 优化与实测亮点（预览 `1920x1280` / 33MP 导出 / 批量队列）：
+- **P0 瓶颈消除（`HostBufferPool::ensure_host_backing` 池化回读）**：GPU 最终读回复用预提交主机内存块，33MP 全尺寸稳态 `graph_overhead_ms` 从 P2 的 OpenCL `28.34 ms` / Vulkan `16.86 ms` 降至 **`1.60 ms` / `0.122 ms`**，33MP 全量总耗时随之从 `202.85 / 212.08 ms` 压低至 **`135.72 / 140.21 ms`**（Table 4 Host Pool 命中率 `4 / 1`，峰值严格固定 `37.5 MB`）。
+- **共享频率基收益（15 项 P2 全算子混合叠加）**：CPU 从 `936.79 ms` 降至 `560.71 ms`（**1.67x，节省 40.1%**）；OpenCL 从 `31.39 ms` 降至 `25.27 ms`（**1.24x，节省 19.5%**）；Vulkan 从 `23.60 ms` 降至 `16.35 ms`（**1.44x，节省 30.7%**，`9..15` 边际 `0.691 ms/eff`）。
+- **算子融合收益（`enable_fusion=true` vs `false`，8 项连续像素算子 2 次融合派发 `9` 节点）**：OpenCL GPU 驻留 `9.53 ms -> 3.19 ms`（**2.99x，节省 66.5%**，含 D2H `2.11x`）；Vulkan GPU 驻留 `5.30 ms -> 1.82 ms`（**2.91x，节省 65.6%**，含 D2H `1.54x`）。10 项全不同 P2 管线融合 7 个节点：OpenCL 驻留 **1.66x**（`7.14 ms`），Vulkan 驻留 **1.72x**（`3.45 ms`）。
+- **增量重算收益（15 项仅改末节点 `Brightening_2`，执行 `1 / 18` 节点）**：CPU **31.10x**（`17.52 ms` vs `544.97 ms`）；OpenCL GPU 驻留 **19.80x**（`0.805 ms` vs `15.94 ms`）；Vulkan GPU 驻留 **18.68x**（`0.528 ms` vs `9.87 ms`）。
+- **批量队列、L1/L2 预加载与资源水位（Table 7，12 张 `1280x854` 10 项全算子 + Display P3 ICC）**：OpenCL `3726.12 ms`（`3.22 img/s`，Host `16.7 MB / 91.7%`、VRAM `483.7 MB / 83.6%`，`L1 12 / L2 12` 预加载全命中，4/4 次前台预览并发抢占）；Vulkan `3780.70 ms`（`3.17 img/s`，Host `16.7 MB / 91.7%`、VRAM `483.7 MB / 83.6%`，`L1 12 / L2 12` 预加载全命中，4/4 次前台并发抢占）。
 
 ---
 
@@ -181,7 +198,11 @@ ctest --test-dir build --output-on-failure -V
 | **P1.5** | 算子融合（Operator Fusion） | **已完成** | 通过 `ExecuteOptions::enable_fusion` 自动将连续无蒙版频率算子链（含可选 `FrequencyMerge`）及连续色彩算子链折叠为单 Kernel Dispatch（CPU / OpenCL / Vulkan 全支持并验证一致性 `< 5e-4`，GPU 驻留实测最高提速 **3.33x**）。 |
 | **P2** | 剩余人像精修算子迁移（纹理 4 / 色彩 4 / 几何形变 3） | **已完成** | 已补全色彩组（肤色/美白/红润/提亮 + 严格选区蒙版端口）与几何组（Wendland C2 + Catmull-Rom 双三次形变内核 + 瘦脸/五官/美体 + 关键点端口编码），CPU / OpenCL / Vulkan 三端通过单调性、零接缝分块、增量重算与数值一致性单测。 |
 | **P2** | 基础数据准备层（图像编解码 / LibRaw RAW / CNN 人脸检测与语义蒙版） | **已完成** | 支持 JPEG/PNG/BMP/TGA/PPM/TIFF 读写，静态集成 `LibRaw 0.22.3` 解码 16-bit RAW/DNG（含 DNG 单测验证），静态集成 `libfacedetection` CNN 实现真实人脸检测 + 5 关键点 + 语义蒙版生成（`FaceAnalysisNode`）。 |
-| **P3** | 编辑会话持久化 / ICC 色彩管理 / 多级缓存与异步优先级调度 | **未完成** | 待下一阶段（P3）实现：JSON 会话保存/还原、线性工作空间 + sRGB/Display P3 + `lcms2` ICC 嵌入、L1/L2/L3 缓存策略、异步优先级调度器（预览 > 缩略图 > 批量导出）及批量 CLI。 |
+| **P3** | 非破坏性 JSON 会话持久化 | **已完成** | 基于 `nlohmann/json` 实现完整会话参数、开关、显式关键点与色彩空间双向无损往返，`load_session_json` 重算逐像素一致（`max_abs_diff == 0.0f`）。 |
+| **P3** | 色彩管理与 ICC 配置文件嵌入 | **已完成** | 内部严格 `LinearSRGB` 浮点工作空间；集成静态 `lcms2` 实现 sRGB / Display P3 生成、识别与转换，PNG (`iCCP`) / JPEG (`APP2`) / TIFF 真实嵌入并可往返识别；预览与导出保持色彩语义一致。 |
+| **P3** | 多级缓存（L1/L2/L3）与 Spec 4.3 失效策略 | **已完成** | L1 解码、L2 人脸/蒙版与 L3 渲染结果均按分辨率/色彩空间/依赖版本严格隔离，上游曝光/形变自动失效 L2 并拒绝过期 L3（单测验证零误复用与有界 LRU 淘汰）。 |
+| **P3** | 优先级异步调度、批量 CLI 与池化读回优化 | **已完成** | `AsyncTaskScheduler` 支持 `InteractivePreview > Thumbnail > BatchExport` 严格抢占与拖拽取消；`BatchProcessor` + `portraitflow_batch.exe` 实现 L1/L2 后台预加载且不阻塞交互预览；`HostBufferPool::ensure_host_backing` 将 33MP 读回分配开销压至 `<= 1.6 ms`。 |
+| **P3** | 上层宿主直显画布纹理交换 | **部分完成（引擎侧就绪）** | 引擎已提供零中间读回（`ensure_host_output=false`）及 OpenCL/Vulkan 设备句柄；与朋友宿主 UI（Qt/OpenGL/Vulkan Surface）的零拷贝交换接口因缺宿主源码归入「待外部条件」。 |
 | **P4** | Halide 按需评估与干净环境可复现构建终验 | **未完成** | 按文档口径保留在 P4 进行实测评估与干净克隆复现验证（仅实测显著优于现有后端才接入）。 |
 
 > **待外部条件说明（诚实边界）**：「在朋友现有宿主软件上做集成」及「拿真实人像样片对照原算法做画质主观验收」依赖外部工程源码接口与实拍样片（需提供宿主工程集成接口定义、测试 RAW/JPEG 样片集及原算法预期对比基准），本仓库内已完成与 UI 解耦的独立引擎与合成图/DNG 自动化验收。
@@ -190,6 +211,5 @@ ctest --test-dir build --output-on-failure -V
 
 ## 5. 后续开发路线
 
-1. **推进 P3 全链路与并发调度（下一阶段）**：实现非破坏性 JSON 编辑会话往返（逐像素一致）、`lcms2` 线性/sRGB/Display P3 色彩管理与 PNG/JPEG/TIFF ICC 嵌入、L1/L2/L3 多级缓存防误复用规则、优先级异步调度器与多图批量队列 CLI，并优化导出主机内存池复用以消除 P0 定位的 `~17–28 ms` 裸分配开销。
-2. **推进 P4 Halide 评估与洁净复现验收**：使用单个代表性算子评估 Halide 与现有 CPU/OpenCL/Vulkan 同口径性能对比，并执行全空白目录 `git clone` 独立构建验证。
-3. **外部集成与画质终验（待外部条件）**：接入好友宿主应用渲染画布（零回读纹理交换），并使用好友提供的实拍样片对磨皮/肤色/形变参数做视觉画质回归校准。
+1. **推进 P4 Halide 评估与洁净复现验收（下一阶段）**：使用单个代表性算子评估 Halide 与现有 CPU/OpenCL/Vulkan 同口径性能对比（决定是否接入并写入 `docs/`），并执行全空白目录 `git clone` 独立构建验证。
+2. **外部集成与画质终验（待外部条件）**：接入好友宿主应用渲染画布（零回读纹理交换），并使用好友提供的实拍样片对磨皮/肤色/形变参数做视觉画质回归校准。

@@ -87,6 +87,14 @@ public:
     const ComputeGraph& graph() const { return pipeline_.graph; }
     const BuiltPipeline& pipeline() const { return pipeline_; }
 
+    ConstImagePtr full_source() const { return full_source_; }
+    void set_full_source(ConstImagePtr source);
+    float split_sigma() const { return split_sigma_; }
+    bool with_face_analysis() const { return with_face_analysis_; }
+    ColorSpace working_color_space() const { return working_color_space_; }
+    ColorSpace export_color_space() const { return export_color_space_; }
+    void set_export_color_space(ColorSpace cs) { export_color_space_ = cs; }
+
     // Mutate parameters or toggle effects non-destructively (source image is never modified).
     bool set_effect_param(size_t effect_index, const std::string& key, ParamValue value);
     bool set_effect_enabled(size_t effect_index, bool enabled);
@@ -110,6 +118,10 @@ private:
     int32_t cached_preview_w_ = 0;
     int32_t cached_preview_h_ = 0;
     bool using_preview_source_ = false;
+    float split_sigma_ = 4.0f;
+    bool with_face_analysis_ = false;
+    ColorSpace working_color_space_ = ColorSpace::LinearSRGB;
+    ColorSpace export_color_space_ = ColorSpace::SRGB;
     BuiltPipeline pipeline_;
 };
 

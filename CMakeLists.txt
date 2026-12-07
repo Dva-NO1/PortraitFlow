@@ -13,6 +13,7 @@ option(PORTRAITFLOW_ENABLE_VULKAN "Enable runtime-loaded Vulkan Compute backend"
 option(PORTRAITFLOW_ENABLE_LIBRAW "Enable LibRaw RAW/DNG decoding" ON)
 option(PORTRAITFLOW_ENABLE_LIBTIFF "Enable libtiff TIFF decoding/encoding" ON)
 option(PORTRAITFLOW_ENABLE_FACEDETECT "Enable libfacedetection CNN face/landmark detection" ON)
+option(PORTRAITFLOW_ENABLE_LCMS2 "Enable LittleCMS ICC color management" ON)
 
 find_package(Threads REQUIRED)
 include(FetchContent)
@@ -38,6 +39,10 @@ set(PORTRAITFLOW_CORE_SOURCES
     src/operators/geometry_ops.cpp
     src/io/image_io.cpp
     src/analysis/face_analyzer.cpp
+    src/color/color_management.cpp
+    src/session/session_io.cpp
+    src/runtime/multi_level_cache.cpp
+    src/runtime/async_scheduler.cpp
 )
 
 add_library(PortraitFlow STATIC ${PORTRAITFLOW_CORE_SOURCES})
@@ -182,6 +187,33 @@ else()
     target_compile_definitions(PortraitFlow PUBLIC PORTRAITFLOW_ENABLE_FACEDETECT=0)
 endif()
 
+# LittleCMS (ICC color profiles & transforms)
+if(PORTRAITFLOW_ENABLE_LCMS2)
+    set(LCMS2_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    set(LCMS2_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
+    set(LCMS2_BUILD_PLUGINS OFF CACHE BOOL "" FORCE)
+    FetchContent_Declare(
+        lcms2
+        URL https://github.com/mm2/Little-CMS/archive/refs/tags/lcms2.20.tar.gz
+        DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    )
+    FetchContent_MakeAvailable(lcms2)
+    target_link_libraries(PortraitFlow PRIVATE lcms2_static)
+    target_compile_definitions(PortraitFlow PUBLIC PORTRAITFLOW_ENABLE_LCMS2=1)
+else()
+    target_compile_definitions(PortraitFlow PUBLIC PORTRAITFLOW_ENABLE_LCMS2=0)
+endif()
+
+# nlohmann/json (non-destructive session serialization)
+set(JSON_BuildTests OFF CACHE BOOL "" FORCE)
+FetchContent_Declare(
+    nlohmann_json
+    URL https://github.com/nlohmann/json/archive/refs/tags/v3.12.0.tar.gz
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+)
+FetchContent_MakeAvailable(nlohmann_json)
+target_link_libraries(PortraitFlow PRIVATE nlohmann_json::nlohmann_json)
+
 if(UNIX AND NOT APPLE)
     target_link_libraries(PortraitFlow PRIVATE dl)
 endif()
@@ -200,6 +232,8 @@ endif()
 if(PORTRAITFLOW_BUILD_EXAMPLES)
     add_executable(portraitflow_demo examples/demo_main.cpp)
     target_link_libraries(portraitflow_demo PRIVATE PortraitFlow)
+    add_executable(portraitflow_batch examples/batch_main.cpp)
+    target_link_libraries(portraitflow_batch PRIVATE PortraitFlow)
 endif()
 
 if(PORTRAITFLOW_BUILD_TESTS)
@@ -211,6 +245,7 @@ if(PORTRAITFLOW_BUILD_TESTS)
         tests/test_memory_pool.cpp
         tests/test_operators_backends.cpp
         tests/test_p2_full_pipeline.cpp
+        tests/test_p3_pipeline.cpp
     )
     target_link_libraries(portraitflow_tests PRIVATE PortraitFlow)
     add_test(NAME PortraitFlowUnitTests COMMAND portraitflow_tests)

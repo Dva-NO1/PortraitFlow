@@ -54,6 +54,9 @@ public:
     // Allocates host memory lazily (used during GPU-to-host readback).
     float* allocate_host_memory() const;
 
+    // Attaches pool-managed host backing lazily (eliminates raw OS allocs on GPU->Host readback).
+    bool attach_host_memory(float* host_ptr, size_t capacity_floats, HostReleaser releaser) const;
+
     SyncState sync_state() const { return sync_state_; }
     void mark_host_valid() const {
         if (sync_state_ == SyncState::DeviceOnly) {
@@ -97,6 +100,7 @@ public:
     HostBufferPool& operator=(const HostBufferPool&) = delete;
 
     ImagePtr acquire(int32_t width, int32_t height, int32_t channels = 4, bool allocate_host = true);
+    void ensure_host_backing(const ImageBuffer& buf);
     void clear();
     MemoryStats stats() const;
     void reset_stats();

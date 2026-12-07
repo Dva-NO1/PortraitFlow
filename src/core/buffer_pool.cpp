@@ -144,6 +144,63 @@ ImagePtr HostBufferPool::acquire(int32_t width, int32_t height, int32_t channels
     return std::make_shared<ImageBuffer>(width, height, channels, ptr, capacity_floats, std::move(releaser));
 }
 
+void HostBufferPool::ensure_host_backing(const ImageBuffer& buf) {
+    if (buf.has_host_memory()) {
+        return;
+    }
+    const size_t needed = buf.float_count();
+    if (needed == 0) {
+        return;
+    }
+    const size_t capacity_floats = ((needed + 15u) / 16u) * 16u;
+    const uint64_t capacity_bytes = static_cast<uint64_t>(capacity_floats) * sizeof(float);
+
+    float* ptr = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = free_lists_.find(capacity_floats);
+        if (it != free_lists_.end() && !it->second.empty()) {
+            ptr = it->second.back();
+            it->second.pop_back();
+            ++stats_.pool_hits;
+            ++stats_.in_use_buffers;
+        }
+    }
+
+    if (ptr == nullptr) {
+        ptr = pool_aligned_alloc(capacity_floats);
+        std::lock_guard<std::mutex> lock(mutex_);
+        ++stats_.pool_misses;
+        ++stats_.total_allocations;
+        ++stats_.in_use_buffers;
+        stats_.current_bytes += capacity_bytes;
+        if (stats_.current_bytes > stats_.peak_bytes) {
+            stats_.peak_bytes = stats_.current_bytes;
+        }
+    }
+
+    auto token = pool_registry().get_or_create(this);
+    ImageBuffer::HostReleaser releaser = [this, token](float* released_ptr, size_t cap) {
+        if (!released_ptr) {
+            return;
+        }
+        std::lock_guard<std::mutex> life_lock(token->mutex);
+        if (token->alive) {
+            this->release_buffer(released_ptr, cap);
+        } else {
+            pool_aligned_free(released_ptr);
+        }
+    };
+
+    if (!buf.attach_host_memory(ptr, capacity_floats, std::move(releaser))) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        free_lists_[capacity_floats].push_back(ptr);
+        if (stats_.in_use_buffers > 0) {
+            --stats_.in_use_buffers;
+        }
+    }
+}
+
 void HostBufferPool::release_buffer(float* ptr, size_t capacity_floats) {
     std::lock_guard<std::mutex> lock(mutex_);
     free_lists_[capacity_floats].push_back(ptr);

@@ -41,6 +41,7 @@ struct DecodedImage {
     int32_t source_bit_depth = 8;
     std::string camera_model;
     std::string decoder_backend;
+    std::vector<uint8_t> icc_profile;
 };
 
 // Decodes JPEG, PNG, BMP, TGA, PPM, TIFF (8/16-bit), or camera RAW/DNG (LibRaw) into RGBA32F.

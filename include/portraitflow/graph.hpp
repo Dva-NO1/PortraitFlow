@@ -125,6 +125,7 @@ public:
     NodeId add_node(std::shared_ptr<Node> node);
     bool remove_node(NodeId id);
     std::shared_ptr<Node> get_node(NodeId id) const;
+    std::vector<NodeId> node_ids() const;
     size_t node_count() const { return nodes_.size(); }
 
     // Connects src_node:src_port -> dst_node:dst_port. Rejects cycles and invalid nodes/ports.

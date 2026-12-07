@@ -3,6 +3,7 @@
 #endif
 
 #include "portraitflow/io.hpp"
+#include "portraitflow/color_management.hpp"
 #include "portraitflow/image_utils.hpp"
 #include "core/thread_pool.hpp"
 
@@ -13,6 +14,7 @@
 #include <cstdint>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <sstream>
 #include <stdexcept>
@@ -65,58 +67,378 @@ inline float clamp01(float v) {
     return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
 }
 
-inline float srgb_to_linear(float c) {
-    c = clamp01(c);
-    return (c <= 0.04045f) ? (c / 12.92f) : std::pow((c + 0.055f) / 1.055f, 2.4f);
-}
-
-inline float linear_to_srgb(float c) {
-    c = clamp01(c);
-    return (c <= 0.0031308f) ? (c * 12.92f) : (1.055f * std::pow(c, 1.0f / 2.4f) - 0.055f);
-}
-
-inline void linear_srgb_to_linear_p3(float r, float g, float b,
-                                     float& out_r, float& out_g, float& out_b) {
-    out_r = clamp01(0.8224621f * r + 0.1775380f * g);
-    out_g = clamp01(0.0331941f * r + 0.9668058f * g);
-    out_b = clamp01(0.0170827f * r + 0.0723974f * g + 0.9105199f * b);
-}
-
 inline uint8_t float_to_u8(float v) {
     const int32_t q = static_cast<int32_t>(std::lround(clamp01(v) * 255.0f));
     return static_cast<uint8_t>(std::max<int32_t>(0, std::min<int32_t>(255, q)));
 }
 
-void convert_linear_srgb_buffer(ImageBuffer& img, ColorSpace target_space) {
-    if (target_space == ColorSpace::LinearSRGB || !img.has_host_memory()) {
+inline void append_be16(std::vector<uint8_t>& out, uint16_t v) {
+    out.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+    out.push_back(static_cast<uint8_t>(v & 0xFFu));
+}
+
+inline void append_be32(std::vector<uint8_t>& out, uint32_t v) {
+    out.push_back(static_cast<uint8_t>((v >> 24) & 0xFFu));
+    out.push_back(static_cast<uint8_t>((v >> 16) & 0xFFu));
+    out.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+    out.push_back(static_cast<uint8_t>(v & 0xFFu));
+}
+
+inline uint32_t load_be32(const uint8_t* p) {
+    return (static_cast<uint32_t>(p[0]) << 24) |
+           (static_cast<uint32_t>(p[1]) << 16) |
+           (static_cast<uint32_t>(p[2]) << 8) |
+           static_cast<uint32_t>(p[3]);
+}
+
+bool read_be16(std::ifstream& in, uint16_t& out) {
+    uint8_t b[2]{};
+    in.read(reinterpret_cast<char*>(b), 2);
+    if (in.gcount() != 2) {
+        return false;
+    }
+    out = static_cast<uint16_t>((static_cast<uint16_t>(b[0]) << 8) | static_cast<uint16_t>(b[1]));
+    return true;
+}
+
+bool read_be32(std::ifstream& in, uint32_t& out) {
+    uint8_t b[4]{};
+    in.read(reinterpret_cast<char*>(b), 4);
+    if (in.gcount() != 4) {
+        return false;
+    }
+    out = load_be32(b);
+    return true;
+}
+
+uint32_t png_crc32(const uint8_t* data, size_t len) {
+    static const std::array<uint32_t, 256> kTable = []() {
+        std::array<uint32_t, 256> tbl{};
+        for (uint32_t n = 0; n < 256u; ++n) {
+            uint32_t c = n;
+            for (int k = 0; k < 8; ++k) {
+                c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+            }
+            tbl[n] = c;
+        }
+        return tbl;
+    }();
+
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0; i < len; ++i) {
+        crc = kTable[(crc ^ data[i]) & 0xFFu] ^ (crc >> 8);
+    }
+    return crc ^ 0xFFFFFFFFu;
+}
+
+void vector_stbi_write_callback(void* context, void* data, int size) {
+    if (context == nullptr || data == nullptr || size <= 0) {
         return;
     }
-    const size_t pixels = img.pixel_count();
-    const int32_t ch = img.channels();
-    if (pixels == 0 || ch < 3) {
-        return;
+    auto* out = static_cast<std::vector<uint8_t>*>(context);
+    const auto* bytes = static_cast<const uint8_t*>(data);
+    out->insert(out->end(), bytes, bytes + static_cast<size_t>(size));
+}
+
+bool write_binary_file(const std::string& path, const std::vector<uint8_t>& bytes) {
+    std::ofstream out(path, std::ios::binary);
+    if (!out.is_open()) {
+        return false;
     }
-    float* data = img.host_data();
-    if (target_space == ColorSpace::SRGB) {
-        for (size_t i = 0; i < pixels; ++i) {
-            float* px = data + i * static_cast<size_t>(ch);
-            px[0] = linear_to_srgb(px[0]);
-            px[1] = linear_to_srgb(px[1]);
-            px[2] = linear_to_srgb(px[2]);
+    out.write(reinterpret_cast<const char*>(bytes.data()),
+              static_cast<std::streamsize>(bytes.size()));
+    return out.good();
+}
+
+constexpr std::array<uint8_t, 8> kPngSignature = {
+    0x89u, 0x50u, 0x4Eu, 0x47u, 0x0Du, 0x0Au, 0x1Au, 0x0Au
+};
+
+bool inject_png_icc_chunk(std::vector<uint8_t>& png_bytes,
+                          const std::vector<uint8_t>& icc_profile) {
+    if (icc_profile.empty()) {
+        return true;
+    }
+    if (png_bytes.size() < 33u ||
+        !std::equal(kPngSignature.begin(), kPngSignature.end(), png_bytes.begin())) {
+        return false;
+    }
+    if (std::memcmp(png_bytes.data() + 12, "IHDR", 4) != 0) {
+        return false;
+    }
+    const uint32_t ihdr_len = load_be32(png_bytes.data() + 8);
+    const size_t insert_pos = 8u + 4u + 4u + static_cast<size_t>(ihdr_len) + 4u;
+    if (ihdr_len != 13u || insert_pos > png_bytes.size()) {
+        return false;
+    }
+    if (icc_profile.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
+        return false;
+    }
+
+    std::vector<unsigned char> raw_copy(icc_profile.begin(), icc_profile.end());
+    int comp_len = 0;
+    unsigned char* comp_ptr = stbi_zlib_compress(
+        raw_copy.data(), static_cast<int>(raw_copy.size()), &comp_len, 8);
+    struct StbiwFreeGuard {
+        unsigned char* p = nullptr;
+        ~StbiwFreeGuard() {
+            if (p != nullptr) {
+                STBIW_FREE(p);
+            }
         }
-    } else if (target_space == ColorSpace::DisplayP3) {
-        for (size_t i = 0; i < pixels; ++i) {
-            float* px = data + i * static_cast<size_t>(ch);
-            float pr = 0.0f;
-            float pg = 0.0f;
-            float pb = 0.0f;
-            linear_srgb_to_linear_p3(px[0], px[1], px[2], pr, pg, pb);
-            px[0] = linear_to_srgb(pr);
-            px[1] = linear_to_srgb(pg);
-            px[2] = linear_to_srgb(pb);
+    } comp_guard{comp_ptr};
+
+    if (comp_ptr == nullptr || comp_len <= 0) {
+        return false;
+    }
+
+    static constexpr char kProfileName[] = "PortraitFlow ICC";
+    constexpr size_t kNameBytes = sizeof(kProfileName);  // includes trailing NUL
+    const size_t data_len = kNameBytes + 1u + static_cast<size_t>(comp_len);
+    if (data_len > static_cast<size_t>(std::numeric_limits<uint32_t>::max())) {
+        return false;
+    }
+
+    std::vector<uint8_t> chunk;
+    chunk.reserve(12u + data_len);
+    append_be32(chunk, static_cast<uint32_t>(data_len));
+    chunk.push_back('i');
+    chunk.push_back('C');
+    chunk.push_back('C');
+    chunk.push_back('P');
+    chunk.insert(chunk.end(),
+                 reinterpret_cast<const uint8_t*>(kProfileName),
+                 reinterpret_cast<const uint8_t*>(kProfileName) + kNameBytes);
+    chunk.push_back(0u);  // Compression method 0 = zlib deflate
+    chunk.insert(chunk.end(), comp_ptr, comp_ptr + static_cast<size_t>(comp_len));
+
+    const uint32_t crc = png_crc32(chunk.data() + 4u, 4u + data_len);
+    append_be32(chunk, crc);
+
+    png_bytes.insert(png_bytes.begin() + static_cast<std::ptrdiff_t>(insert_pos),
+                     chunk.begin(), chunk.end());
+    return true;
+}
+
+std::vector<uint8_t> extract_png_icc_profile(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in.is_open()) {
+        return {};
+    }
+    std::array<uint8_t, 8> sig{};
+    in.read(reinterpret_cast<char*>(sig.data()), 8);
+    if (in.gcount() != 8 || sig != kPngSignature) {
+        return {};
+    }
+
+    for (;;) {
+        uint32_t chunk_len = 0;
+        if (!read_be32(in, chunk_len)) {
+            break;
+        }
+        char chunk_type[4]{};
+        in.read(chunk_type, 4);
+        if (in.gcount() != 4) {
+            break;
+        }
+
+        if (std::memcmp(chunk_type, "iCCP", 4) == 0) {
+            if (chunk_len < 3u || chunk_len > 64u * 1024u * 1024u) {
+                break;
+            }
+            std::vector<uint8_t> data(chunk_len);
+            in.read(reinterpret_cast<char*>(data.data()), static_cast<std::streamsize>(chunk_len));
+            if (static_cast<uint32_t>(in.gcount()) != chunk_len) {
+                break;
+            }
+            in.seekg(4, std::ios::cur);  // skip CRC
+
+            size_t nul_pos = 0;
+            const size_t name_limit = std::min<size_t>(chunk_len, 80u);
+            while (nul_pos < name_limit && data[nul_pos] != 0u) {
+                ++nul_pos;
+            }
+            if (nul_pos == 0u || nul_pos >= name_limit || nul_pos + 2u >= chunk_len) {
+                continue;
+            }
+            if (data[nul_pos + 1u] != 0u) {
+                continue;
+            }
+
+            const size_t comp_len = static_cast<size_t>(chunk_len) - (nul_pos + 2u);
+            if (comp_len > static_cast<size_t>(std::numeric_limits<int>::max())) {
+                continue;
+            }
+            int out_len = 0;
+            char* dec = stbi_zlib_decode_malloc_guesssize_headerflag(
+                reinterpret_cast<const char*>(data.data() + nul_pos + 2u),
+                static_cast<int>(comp_len),
+                16384,
+                &out_len,
+                1);
+            struct StbiFreeGuard {
+                char* p = nullptr;
+                ~StbiFreeGuard() {
+                    if (p != nullptr) {
+                        stbi_image_free(p);
+                    }
+                }
+            } dec_guard{dec};
+
+            if (dec != nullptr && out_len > 0) {
+                const auto* raw = reinterpret_cast<const uint8_t*>(dec);
+                return std::vector<uint8_t>(raw, raw + static_cast<size_t>(out_len));
+            }
+            continue;
+        }
+
+        if (std::memcmp(chunk_type, "IEND", 4) == 0) {
+            break;
+        }
+        if (chunk_len > 256u * 1024u * 1024u) {
+            break;
+        }
+        in.seekg(static_cast<std::streamoff>(chunk_len) + 4, std::ios::cur);
+        if (!in.good()) {
+            break;
         }
     }
-    img.mark_host_modified();
+    return {};
+}
+
+bool inject_jpeg_icc_segments(std::vector<uint8_t>& jpg_bytes,
+                              const std::vector<uint8_t>& icc_profile) {
+    if (icc_profile.empty()) {
+        return true;
+    }
+    if (jpg_bytes.size() < 2u || jpg_bytes[0] != 0xFFu || jpg_bytes[1] != 0xD8u) {
+        return false;
+    }
+
+    constexpr size_t kMaxChunkBytes = 65535u - 16u;  // 2 (len) + 12 ("ICC_PROFILE\0") + 2 (seq/count)
+    const size_t total_chunks = (icc_profile.size() + kMaxChunkBytes - 1u) / kMaxChunkBytes;
+    if (total_chunks == 0u || total_chunks > 255u) {
+        return false;
+    }
+
+    std::vector<uint8_t> segments;
+    segments.reserve(icc_profile.size() + total_chunks * 18u);
+    static constexpr char kApp2Id[12] = {'I','C','C','_','P','R','O','F','I','L','E','\0'};
+
+    size_t offset = 0;
+    for (size_t i = 0; i < total_chunks; ++i) {
+        const size_t chunk_len = std::min(kMaxChunkBytes, icc_profile.size() - offset);
+        const uint16_t seg_len = static_cast<uint16_t>(16u + chunk_len);
+        segments.push_back(0xFFu);
+        segments.push_back(0xE2u);
+        append_be16(segments, seg_len);
+        segments.insert(segments.end(),
+                        reinterpret_cast<const uint8_t*>(kApp2Id),
+                        reinterpret_cast<const uint8_t*>(kApp2Id) + 12u);
+        segments.push_back(static_cast<uint8_t>(i + 1u));
+        segments.push_back(static_cast<uint8_t>(total_chunks));
+        segments.insert(segments.end(),
+                        icc_profile.begin() + static_cast<std::ptrdiff_t>(offset),
+                        icc_profile.begin() + static_cast<std::ptrdiff_t>(offset + chunk_len));
+        offset += chunk_len;
+    }
+
+    jpg_bytes.insert(jpg_bytes.begin() + 2, segments.begin(), segments.end());
+    return true;
+}
+
+std::vector<uint8_t> extract_jpeg_icc_profile(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in.is_open()) {
+        return {};
+    }
+    uint8_t soi[2]{};
+    in.read(reinterpret_cast<char*>(soi), 2);
+    if (in.gcount() != 2 || soi[0] != 0xFFu || soi[1] != 0xD8u) {
+        return {};
+    }
+
+    size_t expected_chunks = 0;
+    std::vector<std::vector<uint8_t>> chunks;
+    std::vector<bool> seen;
+
+    int c = in.get();
+    while (c != EOF) {
+        if (c != 0xFF) {
+            break;
+        }
+        do {
+            c = in.get();
+        } while (c == 0xFF);
+        if (c == EOF) {
+            break;
+        }
+
+        const uint8_t marker = static_cast<uint8_t>(c);
+        if (marker == 0x00u || marker == 0xD9u || marker == 0xDAu) {
+            break;
+        }
+        if (marker == 0xD8u || (marker >= 0xD0u && marker <= 0xD7u) || marker == 0x01u) {
+            c = in.get();
+            continue;
+        }
+
+        uint16_t seg_len = 0;
+        if (!read_be16(in, seg_len) || seg_len < 2u) {
+            break;
+        }
+        const size_t payload_len = static_cast<size_t>(seg_len) - 2u;
+        if (marker == 0xE2u && payload_len >= 14u) {
+            std::vector<uint8_t> payload(payload_len);
+            in.read(reinterpret_cast<char*>(payload.data()), static_cast<std::streamsize>(payload_len));
+            if (static_cast<size_t>(in.gcount()) != payload_len) {
+                break;
+            }
+            if (std::memcmp(payload.data(), "ICC_PROFILE\0", 12) == 0) {
+                const uint8_t seq_no = payload[12];
+                const uint8_t total_chunks = payload[13];
+                if (seq_no >= 1u && total_chunks >= 1u && seq_no <= total_chunks) {
+                    if (expected_chunks == 0u) {
+                        expected_chunks = static_cast<size_t>(total_chunks);
+                        chunks.resize(expected_chunks);
+                        seen.assign(expected_chunks, false);
+                    }
+                    if (static_cast<size_t>(total_chunks) == expected_chunks) {
+                        const size_t idx = static_cast<size_t>(seq_no - 1u);
+                        chunks[idx].assign(payload.begin() + 14, payload.end());
+                        seen[idx] = true;
+                    }
+                }
+            }
+        } else if (payload_len > 0u) {
+            in.seekg(static_cast<std::streamoff>(payload_len), std::ios::cur);
+            if (!in.good()) {
+                break;
+            }
+        }
+
+        c = in.get();
+    }
+
+    if (expected_chunks == 0u) {
+        return {};
+    }
+    size_t total_bytes = 0;
+    for (size_t i = 0; i < expected_chunks; ++i) {
+        if (!seen[i]) {
+            return {};
+        }
+        total_bytes += chunks[i].size();
+    }
+    if (total_bytes == 0u) {
+        return {};
+    }
+    std::vector<uint8_t> out;
+    out.reserve(total_bytes);
+    for (const auto& chunk : chunks) {
+        out.insert(out.end(), chunk.begin(), chunk.end());
+    }
+    return out;
 }
 
 std::string lowercase_extension(const std::string& path) {
@@ -254,9 +576,9 @@ DecodedImage decode_ppm_file(const std::string& path) {
             for (size_t i = 0; i < num_pixels; ++i) {
                 const size_t si = i * 3u;
                 const size_t di = i * 4u;
-                dst[di + 0] = srgb_to_linear(static_cast<float>(raw[si + 0]) * inv_max);
-                dst[di + 1] = srgb_to_linear(static_cast<float>(raw[si + 1]) * inv_max);
-                dst[di + 2] = srgb_to_linear(static_cast<float>(raw[si + 2]) * inv_max);
+                dst[di + 0] = clamp01(static_cast<float>(raw[si + 0]) * inv_max);
+                dst[di + 1] = clamp01(static_cast<float>(raw[si + 1]) * inv_max);
+                dst[di + 2] = clamp01(static_cast<float>(raw[si + 2]) * inv_max);
                 dst[di + 3] = 1.0f;
             }
         } else {
@@ -266,9 +588,9 @@ DecodedImage decode_ppm_file(const std::string& path) {
                 const uint16_t r = static_cast<uint16_t>((raw[si + 0] << 8) | raw[si + 1]);
                 const uint16_t g = static_cast<uint16_t>((raw[si + 2] << 8) | raw[si + 3]);
                 const uint16_t b = static_cast<uint16_t>((raw[si + 4] << 8) | raw[si + 5]);
-                dst[di + 0] = srgb_to_linear(static_cast<float>(r) * inv_max);
-                dst[di + 1] = srgb_to_linear(static_cast<float>(g) * inv_max);
-                dst[di + 2] = srgb_to_linear(static_cast<float>(b) * inv_max);
+                dst[di + 0] = clamp01(static_cast<float>(r) * inv_max);
+                dst[di + 1] = clamp01(static_cast<float>(g) * inv_max);
+                dst[di + 2] = clamp01(static_cast<float>(b) * inv_max);
                 dst[di + 3] = 1.0f;
             }
         }
@@ -278,9 +600,9 @@ DecodedImage decode_ppm_file(const std::string& path) {
             const int32_t g = std::stoi(read_token());
             const int32_t b = std::stoi(read_token());
             const size_t di = i * 4u;
-            dst[di + 0] = srgb_to_linear(static_cast<float>(r) * inv_max);
-            dst[di + 1] = srgb_to_linear(static_cast<float>(g) * inv_max);
-            dst[di + 2] = srgb_to_linear(static_cast<float>(b) * inv_max);
+            dst[di + 0] = clamp01(static_cast<float>(r) * inv_max);
+            dst[di + 1] = clamp01(static_cast<float>(g) * inv_max);
+            dst[di + 2] = clamp01(static_cast<float>(b) * inv_max);
             dst[di + 3] = 1.0f;
         }
     }
@@ -533,15 +855,15 @@ DecodedImage decode_tiff_libtiff(const std::string& path) {
                     const size_t si = static_cast<size_t>(x) * static_cast<size_t>(spp);
                     const size_t di = static_cast<size_t>(x) * 4u;
                     if (spp == 1) {
-                        const float lin = srgb_to_linear(static_cast<float>(s16[si]) * kInv16);
-                        out_row[di + 0] = lin;
-                        out_row[di + 1] = lin;
-                        out_row[di + 2] = lin;
+                        const float v = clamp01(static_cast<float>(s16[si]) * kInv16);
+                        out_row[di + 0] = v;
+                        out_row[di + 1] = v;
+                        out_row[di + 2] = v;
                         out_row[di + 3] = 1.0f;
                     } else {
-                        out_row[di + 0] = srgb_to_linear(static_cast<float>(s16[si + 0]) * kInv16);
-                        out_row[di + 1] = srgb_to_linear(static_cast<float>(s16[si + 1]) * kInv16);
-                        out_row[di + 2] = srgb_to_linear(static_cast<float>(s16[si + 2]) * kInv16);
+                        out_row[di + 0] = clamp01(static_cast<float>(s16[si + 0]) * kInv16);
+                        out_row[di + 1] = clamp01(static_cast<float>(s16[si + 1]) * kInv16);
+                        out_row[di + 2] = clamp01(static_cast<float>(s16[si + 2]) * kInv16);
                         out_row[di + 3] = (spp >= 4) ? clamp01(static_cast<float>(s16[si + 3]) * kInv16) : 1.0f;
                     }
                 }
@@ -552,15 +874,15 @@ DecodedImage decode_tiff_libtiff(const std::string& path) {
                     const size_t si = static_cast<size_t>(x) * static_cast<size_t>(spp);
                     const size_t di = static_cast<size_t>(x) * 4u;
                     if (spp == 1) {
-                        const float lin = srgb_to_linear(static_cast<float>(s8[si]) * kInv8);
-                        out_row[di + 0] = lin;
-                        out_row[di + 1] = lin;
-                        out_row[di + 2] = lin;
+                        const float v = clamp01(static_cast<float>(s8[si]) * kInv8);
+                        out_row[di + 0] = v;
+                        out_row[di + 1] = v;
+                        out_row[di + 2] = v;
                         out_row[di + 3] = 1.0f;
                     } else {
-                        out_row[di + 0] = srgb_to_linear(static_cast<float>(s8[si + 0]) * kInv8);
-                        out_row[di + 1] = srgb_to_linear(static_cast<float>(s8[si + 1]) * kInv8);
-                        out_row[di + 2] = srgb_to_linear(static_cast<float>(s8[si + 2]) * kInv8);
+                        out_row[di + 0] = clamp01(static_cast<float>(s8[si + 0]) * kInv8);
+                        out_row[di + 1] = clamp01(static_cast<float>(s8[si + 1]) * kInv8);
+                        out_row[di + 2] = clamp01(static_cast<float>(s8[si + 2]) * kInv8);
                         out_row[di + 3] = (spp >= 4) ? clamp01(static_cast<float>(s8[si + 3]) * kInv8) : 1.0f;
                     }
                 }
@@ -577,9 +899,9 @@ DecodedImage decode_tiff_libtiff(const std::string& path) {
         for (size_t i = 0; i < n; ++i) {
             const uint32_t abgr = raster[i];
             const size_t di = i * 4u;
-            dst[di + 0] = srgb_to_linear(static_cast<float>(TIFFGetR(abgr)) * kInv8);
-            dst[di + 1] = srgb_to_linear(static_cast<float>(TIFFGetG(abgr)) * kInv8);
-            dst[di + 2] = srgb_to_linear(static_cast<float>(TIFFGetB(abgr)) * kInv8);
+            dst[di + 0] = clamp01(static_cast<float>(TIFFGetR(abgr)) * kInv8);
+            dst[di + 1] = clamp01(static_cast<float>(TIFFGetG(abgr)) * kInv8);
+            dst[di + 2] = clamp01(static_cast<float>(TIFFGetB(abgr)) * kInv8);
             dst[di + 3] = clamp01(static_cast<float>(TIFFGetA(abgr)) * kInv8);
         }
     }
@@ -593,6 +915,14 @@ DecodedImage decode_tiff_libtiff(const std::string& path) {
     result.source_bit_depth = static_cast<int32_t>(bps);
     result.camera_model = camera_model;
     result.decoder_backend = std::string("libtiff ") + TIFFLIB_VERSION_STR_MAJ_MIN_MIC;
+
+    uint32_t icc_size = 0;
+    const void* icc_data = nullptr;
+    if (TIFFGetField(tif, TIFFTAG_ICCPROFILE, &icc_size, &icc_data) == 1 &&
+        icc_size > 0u && icc_data != nullptr) {
+        const auto* icc_bytes = static_cast<const uint8_t*>(icc_data);
+        result.icc_profile.assign(icc_bytes, icc_bytes + icc_size);
+    }
     return result;
 }
 
@@ -712,9 +1042,9 @@ DecodedImage decode_stb_file(const std::string& path, const std::string& ext) {
         constexpr float kInv16 = 1.0f / 65535.0f;
         for (size_t i = 0; i < n; ++i) {
             const size_t idx = i * 4u;
-            dst[idx + 0] = srgb_to_linear(static_cast<float>(pixels[idx + 0]) * kInv16);
-            dst[idx + 1] = srgb_to_linear(static_cast<float>(pixels[idx + 1]) * kInv16);
-            dst[idx + 2] = srgb_to_linear(static_cast<float>(pixels[idx + 2]) * kInv16);
+            dst[idx + 0] = clamp01(static_cast<float>(pixels[idx + 0]) * kInv16);
+            dst[idx + 1] = clamp01(static_cast<float>(pixels[idx + 1]) * kInv16);
+            dst[idx + 2] = clamp01(static_cast<float>(pixels[idx + 2]) * kInv16);
             dst[idx + 3] = clamp01(static_cast<float>(pixels[idx + 3]) * kInv16);
         }
         bit_depth = 16;
@@ -738,9 +1068,9 @@ DecodedImage decode_stb_file(const std::string& path, const std::string& ext) {
         constexpr float kInv8 = 1.0f / 255.0f;
         for (size_t i = 0; i < n; ++i) {
             const size_t idx = i * 4u;
-            dst[idx + 0] = srgb_to_linear(static_cast<float>(pixels[idx + 0]) * kInv8);
-            dst[idx + 1] = srgb_to_linear(static_cast<float>(pixels[idx + 1]) * kInv8);
-            dst[idx + 2] = srgb_to_linear(static_cast<float>(pixels[idx + 2]) * kInv8);
+            dst[idx + 0] = clamp01(static_cast<float>(pixels[idx + 0]) * kInv8);
+            dst[idx + 1] = clamp01(static_cast<float>(pixels[idx + 1]) * kInv8);
+            dst[idx + 2] = clamp01(static_cast<float>(pixels[idx + 2]) * kInv8);
             dst[idx + 3] = clamp01(static_cast<float>(pixels[idx + 3]) * kInv8);
         }
         bit_depth = 8;
@@ -754,6 +1084,11 @@ DecodedImage decode_stb_file(const std::string& path, const std::string& ext) {
     result.source_color_space = ColorSpace::SRGB;
     result.source_bit_depth = bit_depth;
     result.decoder_backend = "stb_image";
+    if (result.format == DecodedFormat::PNG) {
+        result.icc_profile = extract_png_icc_profile(path);
+    } else if (result.format == DecodedFormat::JPEG) {
+        result.icc_profile = extract_jpeg_icc_profile(path);
+    }
     return result;
 }
 
@@ -926,7 +1261,37 @@ DecodedImage load_image_file(const std::string& path, ColorSpace target_space) {
     }
 
     if (decoded.image) {
-        convert_linear_srgb_buffer(*decoded.image, target_space);
+        if (decoded.format == DecodedFormat::RAW) {
+            if (target_space != ColorSpace::LinearSRGB) {
+                ImagePtr converted = ColorManager::convert_color_space(
+                    *decoded.image, ColorSpace::LinearSRGB, target_space);
+                if (converted) {
+                    decoded.image = std::move(converted);
+                }
+            }
+        } else if (!decoded.icc_profile.empty()) {
+            ColorSpace identified = decoded.source_color_space;
+            if (ColorManager::identify_icc_profile(decoded.icc_profile, identified)) {
+                decoded.source_color_space = identified;
+            }
+            ImagePtr working_linear = ColorManager::transform_with_icc_to_linear(
+                *decoded.image, decoded.icc_profile, decoded.source_color_space);
+            if (working_linear) {
+                if (target_space != ColorSpace::LinearSRGB) {
+                    ImagePtr converted = ColorManager::convert_color_space(
+                        *working_linear, ColorSpace::LinearSRGB, target_space);
+                    decoded.image = converted ? std::move(converted) : std::move(working_linear);
+                } else {
+                    decoded.image = std::move(working_linear);
+                }
+            }
+        } else if (target_space != decoded.source_color_space) {
+            ImagePtr converted = ColorManager::convert_color_space(
+                *decoded.image, decoded.source_color_space, target_space);
+            if (converted) {
+                decoded.image = std::move(converted);
+            }
+        }
     }
     return decoded;
 }
@@ -949,10 +1314,21 @@ bool save_image_file(const std::string& path,
         return false;
     }
 
-    const int32_t w = linear_img.width();
-    const int32_t h = linear_img.height();
-    const int32_t src_ch = linear_img.channels();
-    const float* src = linear_img.host_data();
+    ImagePtr converted;
+    const ImageBuffer* src_buf = &linear_img;
+    if (output_space != ColorSpace::LinearSRGB) {
+        converted = ColorManager::convert_color_space(
+            linear_img, ColorSpace::LinearSRGB, output_space);
+        if (!converted || !converted->has_host_memory()) {
+            return false;
+        }
+        src_buf = converted.get();
+    }
+
+    const int32_t w = src_buf->width();
+    const int32_t h = src_buf->height();
+    const int32_t src_ch = src_buf->channels();
+    const float* src = src_buf->host_data();
 
     std::vector<uint8_t> bytes(static_cast<size_t>(w) * static_cast<size_t>(h) * static_cast<size_t>(out_ch));
     auto encode_rows = [&](int32_t y_begin, int32_t y_end) {
@@ -962,25 +1338,9 @@ bool save_image_file(const std::string& path,
             for (int32_t x = 0; x < w; ++x) {
                 const float* sp = src_row + static_cast<size_t>(x) * static_cast<size_t>(src_ch);
                 uint8_t* dp = dst_row + static_cast<size_t>(x) * static_cast<size_t>(out_ch);
-                float r = clamp01(sp[0]);
-                float g = clamp01(sp[1]);
-                float b = clamp01(sp[2]);
-                if (output_space == ColorSpace::SRGB) {
-                    r = linear_to_srgb(r);
-                    g = linear_to_srgb(g);
-                    b = linear_to_srgb(b);
-                } else if (output_space == ColorSpace::DisplayP3) {
-                    float pr = 0.0f;
-                    float pg = 0.0f;
-                    float pb = 0.0f;
-                    linear_srgb_to_linear_p3(r, g, b, pr, pg, pb);
-                    r = linear_to_srgb(pr);
-                    g = linear_to_srgb(pg);
-                    b = linear_to_srgb(pb);
-                }
-                dp[0] = float_to_u8(r);
-                dp[1] = float_to_u8(g);
-                dp[2] = float_to_u8(b);
+                dp[0] = float_to_u8(sp[0]);
+                dp[1] = float_to_u8(sp[1]);
+                dp[2] = float_to_u8(sp[2]);
                 if (out_ch == 4) {
                     dp[3] = float_to_u8(sp[3]);
                 }
@@ -1002,11 +1362,25 @@ bool save_image_file(const std::string& path,
 
     if (ext == ".jpg" || ext == ".jpeg") {
         const int q = std::max(1, std::min(100, jpeg_quality));
-        return stbi_write_jpg(path.c_str(), w, h, 3, bytes.data(), q) != 0;
+        std::vector<uint8_t> jpg_bytes;
+        if (stbi_write_jpg_to_func(vector_stbi_write_callback, &jpg_bytes, w, h, 3, bytes.data(), q) == 0) {
+            return false;
+        }
+        if (!icc_profile.empty() && !inject_jpeg_icc_segments(jpg_bytes, icc_profile)) {
+            return false;
+        }
+        return write_binary_file(path, jpg_bytes);
     }
     if (ext == ".png") {
-        (void)icc_profile;
-        return stbi_write_png(path.c_str(), w, h, out_ch, bytes.data(), w * out_ch) != 0;
+        std::vector<uint8_t> png_bytes;
+        if (stbi_write_png_to_func(
+                vector_stbi_write_callback, &png_bytes, w, h, out_ch, bytes.data(), w * out_ch) == 0) {
+            return false;
+        }
+        if (!icc_profile.empty() && !inject_png_icc_chunk(png_bytes, icc_profile)) {
+            return false;
+        }
+        return write_binary_file(path, png_bytes);
     }
     if (ext == ".bmp") {
         return stbi_write_bmp(path.c_str(), w, h, 3, bytes.data()) != 0;

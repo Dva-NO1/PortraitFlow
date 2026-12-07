@@ -173,6 +173,7 @@ public:
 
     void set_explicit_landmarks(const PortraitLandmarks& landmarks);
     bool has_explicit_landmarks() const { return has_explicit_landmarks_; }
+    const PortraitLandmarks& explicit_landmarks() const { return explicit_landmarks_; }
 
     std::vector<std::string> input_ports() const override { return {"image", "landmarks"}; }
     std::vector<std::string> output_ports() const override { return {"image"}; }

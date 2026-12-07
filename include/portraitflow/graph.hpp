@@ -56,6 +56,9 @@ public:
         return 0;
     }
 
+    // Marks merge/composite nodes so P0 segmented profiling tracks composite latency separately.
+    virtual bool is_composite_node() const { return false; }
+
     virtual void execute(const NodeExecutionContext& ctx) = 0;
 
     // Optional bypass behavior when enabled_ == false. Default forwards matching input ports to outputs.

@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <memory>
@@ -577,6 +578,12 @@ public:
             if (ctx_->queue) {
                 ctx_->loader.clFinish(ctx_->queue);
             }
+            for (cl::cl_event ev : pending_events_) {
+                if (ev && ctx_->loader.clReleaseEvent) {
+                    ctx_->loader.clReleaseEvent(ev);
+                }
+            }
+            pending_events_.clear();
             if (weight_buf_) {
                 ctx_->loader.clReleaseMemObject(weight_buf_);
                 weight_buf_ = nullptr;
@@ -645,9 +652,16 @@ public:
         return transfers_;
     }
 
+    PhaseTimingStats timing_stats() const override {
+        std::lock_guard<std::mutex> lock(exec_mutex_);
+        return timing_;
+    }
+
     void reset_stats() override {
         std::lock_guard<std::mutex> lock(exec_mutex_);
         transfers_ = TransferStats{};
+        timing_ = PhaseTimingStats{};
+        timing_.has_gpu_kernel_timing = profiling_enabled_;
         if (pool_) {
             pool_->reset_stats();
         }
@@ -655,6 +669,7 @@ public:
 
     void clear_pool() override {
         std::lock_guard<std::mutex> lock(exec_mutex_);
+        release_pending_events_locked();
         if (pool_) {
             pool_->clear_free();
         }
@@ -663,7 +678,11 @@ public:
     void synchronize() override {
         if (!available_ || !ctx_ || !ctx_->queue) return;
         std::lock_guard<std::mutex> lock(exec_mutex_);
+        const auto t0 = std::chrono::steady_clock::now();
         cl::cl_int err = ctx_->loader.clFinish(ctx_->queue);
+        const auto t1 = std::chrono::steady_clock::now();
+        timing_.sync_wait_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+        collect_pending_events_locked();
         if (err != cl::CL_SUCCESS) {
             throw std::runtime_error(std::string("OpenCL clFinish failed: ") + cl::error_name(err));
         }
@@ -1118,8 +1137,23 @@ private:
             return;
         }
 
-        // In-order command queue (properties = 0) guarantees sequential execution order on GPU.
-        ctx_->queue = ctx_->loader.clCreateCommandQueue(ctx_->context, ctx_->device, 0, &err);
+        // Prefer in-order queue with hardware event profiling; fall back to 0 if unsupported.
+        const bool can_profile = (ctx_->loader.clGetEventProfilingInfo != nullptr &&
+                                  ctx_->loader.clReleaseEvent != nullptr);
+        if (can_profile) {
+            ctx_->queue = ctx_->loader.clCreateCommandQueue(
+                ctx_->context, ctx_->device, cl::CL_QUEUE_PROFILING_ENABLE, &err);
+            if (err == cl::CL_SUCCESS && ctx_->queue) {
+                profiling_enabled_ = true;
+            } else {
+                ctx_->queue = nullptr;
+            }
+        }
+        if (!ctx_->queue) {
+            ctx_->queue = ctx_->loader.clCreateCommandQueue(ctx_->context, ctx_->device, 0, &err);
+            profiling_enabled_ = false;
+        }
+        timing_.has_gpu_kernel_timing = profiling_enabled_;
         if (err != cl::CL_SUCCESS || !ctx_->queue) {
             unavailability_reason_ = std::string("clCreateCommandQueue failed: ") + cl::error_name(err);
             device_info_ = "Unavailable";
@@ -1248,13 +1282,16 @@ private:
         }
 
         if (bytes > 0 && buffer.has_host_memory() && state != SyncState::DeviceOnly) {
+            const auto t0 = std::chrono::steady_clock::now();
             cl::cl_int err = ctx_->loader.clEnqueueWriteBuffer(
                 ctx_->queue, handle->mem(), cl::CL_TRUE, 0, bytes, buffer.host_data(),
                 0, nullptr, nullptr);
+            const auto t1 = std::chrono::steady_clock::now();
             if (err != cl::CL_SUCCESS) {
                 throw std::runtime_error(std::string("OpenCL clEnqueueWriteBuffer failed: ") +
                                          cl::error_name(err));
             }
+            timing_.h2d_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
             ++transfers_.h2d_transfers;
             transfers_.h2d_bytes += bytes;
             buffer.mark_synced();
@@ -1292,13 +1329,16 @@ private:
                               ? const_cast<float*>(buffer.host_data())
                               : buffer.allocate_host_memory();
         if (bytes > 0) {
+            const auto t0 = std::chrono::steady_clock::now();
             cl::cl_int err = ctx_->loader.clEnqueueReadBuffer(
                 ctx_->queue, handle->mem(), cl::CL_TRUE, 0, bytes, host_dst,
                 0, nullptr, nullptr);
+            const auto t1 = std::chrono::steady_clock::now();
             if (err != cl::CL_SUCCESS) {
                 throw std::runtime_error(std::string("OpenCL clEnqueueReadBuffer failed: ") +
                                          cl::error_name(err));
             }
+            timing_.d2h_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
             ++transfers_.d2h_transfers;
             transfers_.d2h_bytes += bytes;
         }
@@ -1349,16 +1389,19 @@ private:
             1
         };
 
+        const auto t0 = std::chrono::steady_clock::now();
         cl::cl_int err = ctx_->loader.clEnqueueReadBufferRect(
             ctx_->queue, handle->mem(), cl::CL_TRUE,
             origin, origin, region,
             row_pitch, 0, row_pitch, 0,
             host_dst, 0, nullptr, nullptr);
+        const auto t1 = std::chrono::steady_clock::now();
         if (err != cl::CL_SUCCESS) {
             throw std::runtime_error(std::string("OpenCL clEnqueueReadBufferRect failed: ") +
                                      cl::error_name(err));
         }
 
+        timing_.d2h_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
         ++transfers_.d2h_transfers;
         transfers_.d2h_bytes += static_cast<size_t>(clamped.width) *
                                 static_cast<size_t>(clamped.height) * pixel_bytes;
@@ -1395,6 +1438,8 @@ private:
     void dispatch_2d(cl::cl_kernel kernel, int32_t roi_w, int32_t roi_h) {
         if (roi_w <= 0 || roi_h <= 0) return;
         cl::cl_int err = cl::CL_SUCCESS;
+        cl::cl_event ev = nullptr;
+        cl::cl_event* ev_ptr = profiling_enabled_ ? &ev : nullptr;
         if (wg_x_ > 0 && wg_y_ > 0) {
             const size_t local[2] = {wg_x_, wg_y_};
             const size_t global[2] = {
@@ -1402,19 +1447,57 @@ private:
                 ((static_cast<size_t>(roi_h) + wg_y_ - 1) / wg_y_) * wg_y_
             };
             err = ctx_->loader.clEnqueueNDRangeKernel(
-                ctx_->queue, kernel, 2, nullptr, global, local, 0, nullptr, nullptr);
+                ctx_->queue, kernel, 2, nullptr, global, local, 0, nullptr, ev_ptr);
         } else {
             const size_t global[2] = {static_cast<size_t>(roi_w), static_cast<size_t>(roi_h)};
             err = ctx_->loader.clEnqueueNDRangeKernel(
-                ctx_->queue, kernel, 2, nullptr, global, nullptr, 0, nullptr, nullptr);
+                ctx_->queue, kernel, 2, nullptr, global, nullptr, 0, nullptr, ev_ptr);
         }
         if (err != cl::CL_SUCCESS) {
+            if (ev && ctx_->loader.clReleaseEvent) {
+                ctx_->loader.clReleaseEvent(ev);
+            }
             throw std::runtime_error(std::string("OpenCL clEnqueueNDRangeKernel failed: ") +
                                      cl::error_name(err));
         }
+        if (ev) {
+            pending_events_.push_back(ev);
+        }
+    }
+
+    void collect_pending_events_locked() {
+        if (pending_events_.empty()) return;
+        for (cl::cl_event ev : pending_events_) {
+            if (!ev) continue;
+            if (profiling_enabled_ && ctx_->loader.clGetEventProfilingInfo) {
+                cl::cl_ulong t_start = 0;
+                cl::cl_ulong t_end = 0;
+                if (ctx_->loader.clGetEventProfilingInfo(
+                        ev, cl::CL_PROFILING_COMMAND_START, sizeof(t_start), &t_start, nullptr) == cl::CL_SUCCESS &&
+                    ctx_->loader.clGetEventProfilingInfo(
+                        ev, cl::CL_PROFILING_COMMAND_END, sizeof(t_end), &t_end, nullptr) == cl::CL_SUCCESS &&
+                    t_end >= t_start) {
+                    timing_.gpu_kernel_ms += static_cast<double>(t_end - t_start) * 1e-6;
+                }
+            }
+            if (ctx_->loader.clReleaseEvent) {
+                ctx_->loader.clReleaseEvent(ev);
+            }
+        }
+        pending_events_.clear();
+    }
+
+    void release_pending_events_locked() {
+        for (cl::cl_event ev : pending_events_) {
+            if (ev && ctx_ && ctx_->loader.is_loaded() && ctx_->loader.clReleaseEvent) {
+                ctx_->loader.clReleaseEvent(ev);
+            }
+        }
+        pending_events_.clear();
     }
 
     bool available_ = false;
+    bool profiling_enabled_ = false;
     std::string device_info_ = "Unavailable";
     std::string unavailability_reason_;
 
@@ -1439,6 +1522,8 @@ private:
 
     mutable std::mutex exec_mutex_;
     TransferStats transfers_;
+    PhaseTimingStats timing_;
+    std::vector<cl::cl_event> pending_events_;
 };
 
 #else

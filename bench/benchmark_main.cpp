@@ -151,13 +151,41 @@ struct TierResult {
     double source_upload_ms = -1.0;
 };
 
+struct PhaseProfileRow {
+    std::string backend_name;
+    std::string scenario;
+    double total_ms = 0.0;
+    PhaseTimingStats phases;
+};
+
+PhaseTimingStats median_phases(const std::vector<ExecutionStats>& runs) {
+    PhaseTimingStats out;
+    if (runs.empty()) return out;
+    auto med = [&](auto getter) {
+        std::vector<double> v;
+        v.reserve(runs.size());
+        for (const auto& r : runs) v.push_back(getter(r));
+        return median_value(v);
+    };
+    out.h2d_ms = med([](const ExecutionStats& r) { return r.phases.h2d_ms; });
+    out.compute_ms = med([](const ExecutionStats& r) { return r.phases.compute_ms; });
+    out.composite_ms = med([](const ExecutionStats& r) { return r.phases.composite_ms; });
+    out.sync_wait_ms = med([](const ExecutionStats& r) { return r.phases.sync_wait_ms; });
+    out.d2h_ms = med([](const ExecutionStats& r) { return r.phases.d2h_ms; });
+    out.graph_overhead_ms = med([](const ExecutionStats& r) { return r.phases.graph_overhead_ms; });
+    out.gpu_kernel_ms = med([](const ExecutionStats& r) { return r.phases.gpu_kernel_ms; });
+    out.has_gpu_kernel_timing = runs.front().phases.has_gpu_kernel_timing;
+    return out;
+}
+
 TierResult benchmark_tier(ComputeBackend& backend,
                           const ImagePtr& base_source,
                           const std::string& tier_label,
                           const Rect& roi,
                           int32_t tile_size,
                           int32_t steady_iters,
-                          bool measure_warm_cache) {
+                          bool measure_warm_cache,
+                          std::vector<PhaseProfileRow>* out_phases = nullptr) {
     TierResult res;
     res.backend_name = backend.name();
     res.tier_label = tier_label;
@@ -185,6 +213,9 @@ TierResult benchmark_tier(ComputeBackend& backend,
                                            backend, host_pool, opts, &cold_stats);
         (void)cold_out;
         res.cold_ms = cold_stats.total_ms;
+        if (out_phases != nullptr) {
+            out_phases->push_back({backend.name(), tier_label + " — Cold", cold_stats.total_ms, cold_stats.phases});
+        }
 
         // 2. Warm cache hit (optional; zero nodes executed).
         if (measure_warm_cache) {
@@ -214,7 +245,9 @@ TierResult benchmark_tier(ComputeBackend& backend,
         full_opts.force_full_recompute = true;
 
         std::vector<double> steady_samples;
+        std::vector<ExecutionStats> steady_runs;
         steady_samples.reserve(static_cast<size_t>(steady_iters));
+        steady_runs.reserve(static_cast<size_t>(steady_iters));
         uint64_t steady_d2h = 0;
         uint64_t steady_d2h_bytes = 0;
         for (int32_t k = 0; k < steady_iters; ++k) {
@@ -224,51 +257,77 @@ TierResult benchmark_tier(ComputeBackend& backend,
             steady_samples.push_back(st.total_ms);
             steady_d2h = st.transfers.d2h_transfers;
             steady_d2h_bytes = st.transfers.d2h_bytes;
+            steady_runs.push_back(std::move(st));
         }
         res.steady_full_ms = median_value(steady_samples);
         res.d2h_transfers = steady_d2h;
         res.d2h_bytes = steady_d2h_bytes;
+        if (out_phases != nullptr) {
+            out_phases->push_back({backend.name(), tier_label + " — Steady Full",
+                                   res.steady_full_ms, median_phases(steady_runs)});
+        }
 
         // 3b. On GPU, also measure pure device-resident compute (synchronized, zero D2H readback).
         if (backend.type() != BackendType::CPU) {
             ExecuteOptions dev_full_opts = full_opts;
             dev_full_opts.ensure_host_output = false;
             std::vector<double> dev_samples;
+            std::vector<ExecutionStats> dev_runs;
             dev_samples.reserve(static_cast<size_t>(steady_iters));
+            dev_runs.reserve(static_cast<size_t>(steady_iters));
             for (int32_t k = 0; k < steady_iters; ++k) {
                 ExecutionStats st;
                 pipe.graph.execute(pipe.output_id, pipe.output_port, backend, host_pool, dev_full_opts, &st);
                 dev_samples.push_back(st.total_ms);
+                dev_runs.push_back(std::move(st));
             }
             res.steady_device_only_ms = median_value(dev_samples);
+            if (out_phases != nullptr) {
+                out_phases->push_back({backend.name(), tier_label + " — Steady GPU-Only",
+                                       res.steady_device_only_ms, median_phases(dev_runs)});
+            }
         }
 
         // 4. Incremental tweak of last node (Hydration.strength).
         const NodeId last_effect = pipe.effect_ids.back();
         std::vector<double> inc_samples;
+        std::vector<ExecutionStats> inc_runs;
         inc_samples.reserve(static_cast<size_t>(steady_iters));
+        inc_runs.reserve(static_cast<size_t>(steady_iters));
         for (int32_t k = 0; k < steady_iters; ++k) {
             const float val = (k % 2 == 0) ? 0.55f : 0.45f;
             pipe.graph.set_param(last_effect, "strength", val);
             ExecutionStats st;
             pipe.graph.execute(pipe.output_id, pipe.output_port, backend, host_pool, opts, &st);
             inc_samples.push_back(st.total_ms);
+            inc_runs.push_back(std::move(st));
         }
         res.incremental_last_ms = median_value(inc_samples);
+        if (out_phases != nullptr) {
+            out_phases->push_back({backend.name(), tier_label + " — Inc Last Node",
+                                   res.incremental_last_ms, median_phases(inc_runs)});
+        }
 
         if (backend.type() != BackendType::CPU) {
             ExecuteOptions dev_inc_opts = opts;
             dev_inc_opts.ensure_host_output = false;
             std::vector<double> dev_inc_samples;
+            std::vector<ExecutionStats> dev_inc_runs;
             dev_inc_samples.reserve(static_cast<size_t>(steady_iters));
+            dev_inc_runs.reserve(static_cast<size_t>(steady_iters));
             for (int32_t k = 0; k < steady_iters; ++k) {
                 const float val = (k % 2 == 0) ? 0.62f : 0.48f;
                 pipe.graph.set_param(last_effect, "strength", val);
                 ExecutionStats st;
                 pipe.graph.execute(pipe.output_id, pipe.output_port, backend, host_pool, dev_inc_opts, &st);
                 dev_inc_samples.push_back(st.total_ms);
+                dev_inc_runs.push_back(std::move(st));
             }
             res.incremental_device_only_ms = median_value(dev_inc_samples);
+            if (out_phases != nullptr) {
+                out_phases->push_back({backend.name(), tier_label + " — Inc Last GPU-Only",
+                                       res.incremental_device_only_ms, median_phases(dev_inc_runs)});
+            }
         }
 
         // Release all graph buffers before clearing pools.
@@ -615,8 +674,9 @@ int main(int argc, char** argv) {
         cfg.roi_h,
     };
 
-    // === Table 1: Cold vs Warm Cache & Resolution Tiers ===
+    // === Table 1 & Table 5: Cold vs Warm Cache, Resolution Tiers, and Segmented Critical Path ===
     std::vector<TierResult> tier_results;
+    std::vector<PhaseProfileRow> phase_rows;
     for (ComputeBackend* backend : active_backends) {
         const bool is_cpu = (backend->type() == BackendType::CPU);
         const bool large_full = (static_cast<int64_t>(cfg.full_w) * static_cast<int64_t>(cfg.full_h) >= 16000000LL);
@@ -625,18 +685,18 @@ int main(int argc, char** argv) {
         tier_results.push_back(benchmark_tier(
             *backend, preview_src,
             "Preview (" + std::to_string(cfg.preview_w) + "x" + std::to_string(cfg.preview_h) + ")",
-            Rect{}, cfg.tile_size, cfg.iters, true));
+            Rect{}, cfg.tile_size, cfg.iters, true, &phase_rows));
 
         tier_results.push_back(benchmark_tier(
             *backend, full_src,
             "100% ROI (" + std::to_string(cfg.roi_w) + "x" + std::to_string(cfg.roi_h) + " on " +
                 std::to_string(cfg.full_w) + "x" + std::to_string(cfg.full_h) + ")",
-            roi_rect, cfg.tile_size, cfg.iters, false));
+            roi_rect, cfg.tile_size, cfg.iters, false, &phase_rows));
 
         tier_results.push_back(benchmark_tier(
             *backend, full_src,
             "Full Export (" + std::to_string(cfg.full_w) + "x" + std::to_string(cfg.full_h) + ")",
-            Rect{}, cfg.tile_size, full_iters, false));
+            Rect{}, cfg.tile_size, full_iters, false, &phase_rows));
     }
 
     // Free ~524 MB full-res synthetic source before Preview-tier Tables 2-4 to keep RAM/VRAM lean.
@@ -802,6 +862,20 @@ int main(int argc, char** argv) {
            << r.single_pass_host_out.d2h_transfers << " ("
            << fmt_num(bytes_to_mb(r.single_pass_host_out.d2h_bytes), 1) << " MB) | "
            << r.single_pass_device_only.d2h_transfers << " |\n";
+    }
+    md << "\n";
+
+    md << "## Table 5 — P0 Critical Path Segmented Breakdown (3-Effect Shared Pipeline)\n\n"
+       << "*Split into wall-clock phases (`Total = H2D + Compute + Composite + Sync Wait + D2H + Graph Overhead`); "
+       << "`GPU Kernel HW` reports hardware device kernel time measured via OpenCL event profiling (`clGetEventProfilingInfo`).*\n\n"
+       << "| Backend | Scenario | Total (ms) | H2D (ms) | Compute (ms) | Composite (ms) | Sync Wait (ms) | D2H (ms) | Overhead (ms) | GPU Kernel HW (ms) |\n"
+       << "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n";
+    for (const auto& p : phase_rows) {
+        md << "| " << p.backend_name << " | " << p.scenario << " | " << fmt_ms(p.total_ms) << " | "
+           << fmt_ms(p.phases.h2d_ms) << " | " << fmt_ms(p.phases.compute_ms) << " | "
+           << fmt_ms(p.phases.composite_ms) << " | " << fmt_ms(p.phases.sync_wait_ms) << " | "
+           << fmt_ms(p.phases.d2h_ms) << " | " << fmt_ms(p.phases.graph_overhead_ms) << " | "
+           << (p.phases.has_gpu_kernel_timing ? fmt_ms(p.phases.gpu_kernel_ms) : "—") << " |\n";
     }
     md << "\n";
 

@@ -95,6 +95,7 @@ public:
 
     std::vector<std::string> input_ports() const override { return {"low", "high"}; }
     std::vector<std::string> output_ports() const override { return {"image"}; }
+    bool is_composite_node() const override { return true; }
     void execute(const NodeExecutionContext& ctx) override;
 };
 

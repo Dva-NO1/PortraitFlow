@@ -65,6 +65,7 @@ public:
 
     virtual MemoryStats device_memory_stats() const = 0;
     virtual TransferStats transfer_stats() const = 0;
+    virtual PhaseTimingStats timing_stats() const { return PhaseTimingStats{}; }
     virtual void reset_stats() = 0;
     virtual void clear_pool() = 0;
     virtual void synchronize() = 0;

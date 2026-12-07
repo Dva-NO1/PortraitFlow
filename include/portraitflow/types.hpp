@@ -129,6 +129,17 @@ struct TransferStats {
     uint64_t d2h_bytes = 0;
 };
 
+struct PhaseTimingStats {
+    double h2d_ms = 0.0;             // Host-to-device upload wall time
+    double compute_ms = 0.0;         // Operator compute/dispatch time (excluding composite & transfers)
+    double composite_ms = 0.0;       // Final merge/composite node time
+    double d2h_ms = 0.0;             // Device-to-host readback wall time
+    double sync_wait_ms = 0.0;       // Explicit device synchronization wait (clFinish / vkWait)
+    double graph_overhead_ms = 0.0;  // DAG scheduling, ROI/halo propagation, cache checks
+    double gpu_kernel_ms = 0.0;      // Device-side hardware kernel duration (if supported by backend)
+    bool has_gpu_kernel_timing = false;
+};
+
 struct ExecutionStats {
     double total_ms = 0.0;
     uint32_t nodes_total = 0;
@@ -140,6 +151,7 @@ struct ExecutionStats {
     MemoryStats host_memory;
     MemoryStats device_memory;
     TransferStats transfers;
+    PhaseTimingStats phases;
 };
 
 }  // namespace portraitflow

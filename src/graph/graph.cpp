@@ -435,6 +435,7 @@ ConstImagePtr ComputeGraph::execute(NodeId output_node,
                                     const ExecuteOptions& opts,
                                     ExecutionStats* out_stats) {
     const auto t_start = std::chrono::steady_clock::now();
+    const PhaseTimingStats start_bt = backend.timing_stats();
     ExecutionStats stats;
 
     const std::vector<NodeId> order = required_subgraph(output_node);
@@ -572,6 +573,7 @@ ConstImagePtr ComputeGraph::execute(NodeId output_node,
             outputs
         };
 
+        const PhaseTimingStats before_bt = backend.timing_stats();
         const auto node_t0 = std::chrono::steady_clock::now();
         if (!node->is_enabled()) {
             node->bypass(ctx);
@@ -583,7 +585,23 @@ ConstImagePtr ComputeGraph::execute(NodeId output_node,
             stats.executed_nodes.push_back(id);
         }
         const auto node_t1 = std::chrono::steady_clock::now();
-        stats.node_ms[id] = std::chrono::duration<double, std::milli>(node_t1 - node_t0).count();
+        const PhaseTimingStats after_bt = backend.timing_stats();
+        const double node_ms = std::chrono::duration<double, std::milli>(node_t1 - node_t0).count();
+        stats.node_ms[id] = node_ms;
+
+        if (node->is_enabled()) {
+            const double transfer_delta = std::max(
+                0.0,
+                (after_bt.h2d_ms - before_bt.h2d_ms) +
+                    (after_bt.d2h_ms - before_bt.d2h_ms) +
+                    (after_bt.sync_wait_ms - before_bt.sync_wait_ms));
+            const double pure_compute = std::max(0.0, node_ms - transfer_delta);
+            if (node->is_composite_node()) {
+                stats.phases.composite_ms += pure_compute;
+            } else {
+                stats.phases.compute_ms += pure_compute;
+            }
+        }
 
         CacheEntry entry;
         entry.outputs = std::move(outputs);
@@ -599,6 +617,9 @@ ConstImagePtr ComputeGraph::execute(NodeId output_node,
         dirty_nodes_.erase(id);
     }
 
+    // Drain async GPU/worker queue BEFORE host readback so sync_wait_ms and d2h_ms are measured separately.
+    backend.synchronize();
+
     ConstImagePtr result = cached_output(output_node, output_port);
     if (result && opts.ensure_host_output) {
         if (opts.roi.empty()) {
@@ -607,10 +628,19 @@ ConstImagePtr ComputeGraph::execute(NodeId output_node,
             backend.ensure_host_region(*result, opts.roi);
         }
     }
-    backend.synchronize();
 
     const auto t_end = std::chrono::steady_clock::now();
+    const PhaseTimingStats end_bt = backend.timing_stats();
     stats.total_ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
+    stats.phases.h2d_ms = std::max(0.0, end_bt.h2d_ms - start_bt.h2d_ms);
+    stats.phases.d2h_ms = std::max(0.0, end_bt.d2h_ms - start_bt.d2h_ms);
+    stats.phases.sync_wait_ms = std::max(0.0, end_bt.sync_wait_ms - start_bt.sync_wait_ms);
+    stats.phases.gpu_kernel_ms = std::max(0.0, end_bt.gpu_kernel_ms - start_bt.gpu_kernel_ms);
+    stats.phases.has_gpu_kernel_timing = end_bt.has_gpu_kernel_timing;
+    const double accounted = stats.phases.h2d_ms + stats.phases.compute_ms +
+                             stats.phases.composite_ms + stats.phases.d2h_ms +
+                             stats.phases.sync_wait_ms;
+    stats.phases.graph_overhead_ms = std::max(0.0, stats.total_ms - accounted);
     stats.host_memory = host_pool.stats();
     stats.device_memory = backend.device_memory_stats();
     stats.transfers = backend.transfer_stats();

@@ -13,6 +13,7 @@ void test_non_destructive_source_immutability();
 void test_incremental_recomputation_and_sibling_isolation();
 void test_enable_disable_bypass();
 void test_node_reordering();
+void test_p0_segmented_timing_accounting();
 
 // tests/test_tiling.cpp
 void test_tile_scheduler_partition();
@@ -50,6 +51,8 @@ int main() {
          &portraitflow_tests::test_enable_disable_bypass},
         {"graph/node_reordering",
          &portraitflow_tests::test_node_reordering},
+        {"graph/p0_segmented_timing_accounting",
+         &portraitflow_tests::test_p0_segmented_timing_accounting},
 
         {"tiling/tile_scheduler_partition",
          &portraitflow_tests::test_tile_scheduler_partition},

@@ -2,7 +2,7 @@
 
 高性能 GPU 加速非破坏性图像处理引擎（C++17 独立核心库 `libPortraitFlow`），基于统一 DAG 计算图、共享频率分解、无缝分块（Tiling）、内存/显存池复用与 GPU 数据驻留架构设计，与 UI 框架完全解耦（不依赖 Qt 或任何 GUI 库）。
 
-> 唯一需求与架构依据见 [ENGINE-SPEC.md](ENGINE-SPEC.md)。本 README 严格区分**已实现并实测验证**与**未完成/待补**内容，所有性能数据均来自本机真实运行输出，详见 [docs/benchmark-results.md](docs/benchmark-results.md)。
+> 唯一需求与架构依据见 [ENGINE-SPEC.md](ENGINE-SPEC.md)。本 README 严格区分**已实现并实测验证**与**未完成/待补**内容，所有性能数据均来自本机真实运行输出，详见 [docs/benchmark-results.md](docs/benchmark-results.md)、[docs/p0-bottleneck-analysis.md](docs/p0-bottleneck-analysis.md) 与 [docs/decisions.md](docs/decisions.md)。
 
 ---
 
@@ -69,7 +69,9 @@ PortraitFlow/
 ├── bench/                             # 按 ENGINE-SPEC 5.1 口径的 CLI 基准程序
 ├── examples/                          # 非破坏性编辑演示 CLI
 └── docs/
-    └── benchmark-results.md           # 本机真实基准测试输出报告
+    ├── benchmark-results.md           # 本机真实基准测试输出报告（含 P0 分段关键路径表）
+    ├── p0-bottleneck-analysis.md      # P0 关键路径分段计时与瓶颈定位报告
+    └── decisions.md                   # 自主工程决策记录
 ```
 
 ---
@@ -140,18 +142,19 @@ ctest --test-dir build --output-on-failure -V
 
 | 场景 | CPU (32 线程) | OpenCL GPU（含主机回读 D2H） | OpenCL GPU（显存驻留，无 D2H） |
 | --- | ---: | ---: | ---: |
-| 预览档 `1920x1280` 首次冷缓存 | 82.66 ms | 17.57 ms | — |
+| 预览档 `1920x1280` 首次冷缓存 | 76.19 ms | 21.76 ms | — |
 | 预览档 `1920x1280` 热缓存命中 | 0.002 ms | 0.004 ms | — |
-| 预览档 `1920x1280` 稳态全量重算 | 61.05 ms | 10.51 ms（D2H 37.5 MB） | 2.99 ms |
-| 预览档 `1920x1280` 仅调末节点增量重算 | 8.74 ms | 6.72 ms（D2H 37.5 MB） | 1.24 ms |
-| 100% 原像素 ROI `1280x720`（33MP 图）稳态 | 28.80 ms | 9.08 ms（局部 D2H 14.1 MB） | 1.23 ms |
-| 100% 原像素 ROI 增量末节点 | 3.08 ms | 5.01 ms（局部 D2H 14.1 MB） | 0.335 ms |
-| 33MP 全尺寸导出 `7008x4672` 首次冷缓存 | 1343.34 ms | 223.81 ms | — |
-| 33MP 全尺寸导出稳态全量重算 | 845.54 ms | 135.09 ms（D2H 499.6 MB） | 43.20 ms |
+| 预览档 `1920x1280` 稳态全量重算 | 59.21 ms | 10.21 ms（D2H `5.22 ms` / 37.5 MB） | 4.05 ms（GPU Kernel `3.56 ms`） |
+| 预览档 `1920x1280` 仅调末节点增量重算 | 8.72 ms | 6.43 ms（D2H `4.98 ms` / 37.5 MB） | 1.32 ms（GPU Kernel `1.16 ms`） |
+| 100% 原像素 ROI `1280x720`（33MP 图）稳态 | 27.58 ms | 7.44 ms（局部 D2H `4.59 ms` / 14.1 MB） | 1.93 ms（GPU Kernel `1.66 ms`） |
+| 100% 原像素 ROI 增量末节点 | 2.41 ms | 4.78 ms（局部 D2H `4.15 ms` / 14.1 MB） | 0.581 ms（GPU Kernel `0.475 ms`） |
+| 33MP 全尺寸导出 `7008x4672` 首次冷缓存 | 961.53 ms | 309.47 ms | — |
+| 33MP 全尺寸导出稳态全量重算 | 832.64 ms | 136.29 ms（D2H `61.47 ms` / 499.6 MB） | 60.13 ms（GPU Kernel `52.94 ms`） |
 
-多效果共享收益与增量重算实测（预览档 `1920x1280`）：
-- **共享频率基收益（15 项扩展性模拟）**：CPU 从 `477.07 ms` 降至 `198.81 ms`（**2.40x，节省 58.3%**）；OpenCL 从 `38.23 ms` 降至 `17.71 ms`（**2.16x，节省 53.7%**，单效果边际耗时降至 `~0.62 ms/eff`）。
-- **增量重算收益（15 项仅改末节点，执行 `2 / 18` 节点）**：CPU **21.64x**（`9.01 ms` vs `195.04 ms`）；OpenCL GPU 驻留 **11.19x**（`0.907 ms` vs `10.15 ms`），含主机回读 **2.86x**（`6.80 ms` vs `19.47 ms`，差值主要来自 37.5 MB PCIe 回读）。
+多效果共享收益、增量重算与 P0 瓶颈定位实测（预览档 `1920x1280`）：
+- **共享频率基收益（15 项扩展性模拟）**：CPU 从 `453.29 ms` 降至 `180.80 ms`（**2.51x，节省 60.1%**）；OpenCL 从 `59.37 ms` 降至 `26.57 ms`（**2.23x，节省 55.2%**，新增效果边际耗时约 `1.34 ms/eff`）。
+- **增量重算收益（15 项仅改末节点，执行 `2 / 18` 节点）**：CPU **21.00x**（`9.17 ms` vs `192.51 ms`）；OpenCL GPU 驻留 **8.03x**（`1.67 ms` vs `13.39 ms`），含主机回读 **3.35x**（`7.10 ms` vs `23.80 ms`）。
+- **P0 关键路径瓶颈定位**（详见 [docs/p0-bottleneck-analysis.md](docs/p0-bottleneck-analysis.md)）：预览增量路径 **77.4%** 耗时来自 PCIe D2H 回读（`4.98 ms / 6.43 ms`）；33MP 导出中 D2H 占 `61.47 ms` 且未池化的输出宿主分配产生 `~16.95 ms` Overhead；ROI 冷缓存主要受整图 H2D 上传（`49.85 ms`）及首次显存提交等待（`78.86 ms`）影响。
 - **GPU 全链驻留验证（5 项串联）**：`ensure_host_output=true` 时仅 1 次最终 D2H（37.5 MB），`ensure_host_output=false` 时 0 次 D2H，中间节点零主机回读。
 
 ---
@@ -160,7 +163,7 @@ ctest --test-dir build --output-on-failure -V
 
 | 阶段 / 模块 | 对应文档能力 | 状态 | 说明与诚实边界 |
 | --- | --- | --- | --- |
-| **P0** | 性能基线与分项统计口径（5.1） | **已完成** | 已按冷/热缓存、0/1/2/3/5/9/15 项叠加、共享 vs 独立、增量 vs 全量、预览/100% ROI/33MP 导出分别量化输出。 |
+| **P0** | 性能基线、分段关键路径计时与瓶颈定位 | **已完成** | 已按 5.1 口径分项实测，并实现 H2D / Compute / Composite / Sync Wait / D2H / Overhead / GPU Kernel HW 分段统计，瓶颈报告见 `docs/p0-bottleneck-analysis.md`。 |
 | **P1** | 计算后端抽象层与 CPU 多线程参考后端 | **已完成** | `ComputeBackend` 抽象接口 + 32 线程 `ThreadPool` 分块并行参考实现，与 GPU 严格共用算法语义。 |
 | **P1** | OpenCL GPU 驻留计算后端 | **已完成** | 动态加载系统 `OpenCL.dll`，已在 RTX 5060 实测通过；支持显存池复用、零中间读回、局部 ROI 回读；CPU vs OpenCL 数值一致性单测通过（`max_abs < 1e-3`, `rmse < 1e-4`）。 |
 | **P1** | Vulkan Compute 后端 | **未完成** | 仅保留 `ComputeBackend` 接口与诚实占位（`is_available() == false`），因当前环境缺少 Vulkan SDK 头文件（`vulkan/vulkan.h`）及 `glslc` 着色器编译器，待后续补齐。 |

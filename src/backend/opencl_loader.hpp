@@ -36,6 +36,7 @@ using cl_command_queue_properties = cl_bitfield;
 using cl_mem_flags = cl_bitfield;
 using cl_program_build_info = cl_uint;
 using cl_build_status = cl_int;
+using cl_profiling_info = cl_uint;
 
 struct _cl_platform_id;
 struct _cl_device_id;
@@ -127,6 +128,13 @@ constexpr cl_program_build_info CL_PROGRAM_BUILD_STATUS = 0x1181;
 constexpr cl_program_build_info CL_PROGRAM_BUILD_OPTIONS = 0x1182;
 constexpr cl_program_build_info CL_PROGRAM_BUILD_LOG = 0x1183;
 
+// Command queue & event profiling
+constexpr cl_command_queue_properties CL_QUEUE_PROFILING_ENABLE = (1ULL << 1);
+constexpr cl_profiling_info CL_PROFILING_COMMAND_QUEUED = 0x1280;
+constexpr cl_profiling_info CL_PROFILING_COMMAND_SUBMIT = 0x1281;
+constexpr cl_profiling_info CL_PROFILING_COMMAND_START = 0x1282;
+constexpr cl_profiling_info CL_PROFILING_COMMAND_END = 0x1283;
+
 inline const char* error_name(cl_int err) {
     switch (err) {
         case CL_SUCCESS: return "CL_SUCCESS";
@@ -198,6 +206,8 @@ using PfnClEnqueueNDRangeKernel = cl_int(PF_CL_API_CALL*)(cl_command_queue, cl_k
                                                           const cl_event*, cl_event*);
 using PfnClFlush = cl_int(PF_CL_API_CALL*)(cl_command_queue);
 using PfnClFinish = cl_int(PF_CL_API_CALL*)(cl_command_queue);
+using PfnClGetEventProfilingInfo = cl_int(PF_CL_API_CALL*)(cl_event, cl_profiling_info, size_t, void*, size_t*);
+using PfnClReleaseEvent = cl_int(PF_CL_API_CALL*)(cl_event);
 
 class OpenCLLoader {
 public:
@@ -257,6 +267,8 @@ public:
         ok = load_symbol("clEnqueueNDRangeKernel", clEnqueueNDRangeKernel) && ok;
         ok = load_symbol("clFlush", clFlush) && ok;
         ok = load_symbol("clFinish", clFinish) && ok;
+        load_symbol("clGetEventProfilingInfo", clGetEventProfilingInfo);
+        load_symbol("clReleaseEvent", clReleaseEvent);
 
         if (!ok) {
             if (error_out) *error_out = "OpenCL runtime library is missing required OpenCL 1.2 entry points";
@@ -301,6 +313,8 @@ public:
         clEnqueueNDRangeKernel = nullptr;
         clFlush = nullptr;
         clFinish = nullptr;
+        clGetEventProfilingInfo = nullptr;
+        clReleaseEvent = nullptr;
     }
 
     bool is_loaded() const { return loaded_; }
@@ -328,6 +342,8 @@ public:
     PfnClEnqueueNDRangeKernel clEnqueueNDRangeKernel = nullptr;
     PfnClFlush clFlush = nullptr;
     PfnClFinish clFinish = nullptr;
+    PfnClGetEventProfilingInfo clGetEventProfilingInfo = nullptr;
+    PfnClReleaseEvent clReleaseEvent = nullptr;
 
 private:
     template <typename FnPtr>

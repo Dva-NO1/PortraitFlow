@@ -460,4 +460,68 @@ void test_node_reordering() {
                   std::to_string(diff_reordered.max_abs_diff));
 }
 
+void test_p0_segmented_timing_accounting() {
+    auto src = generate_synthetic_portrait(256, 192, 99);
+    HostBufferPool host_pool;
+    const auto specs = make_p15_effect_specs(3);
+
+    // 1. CPU backend segmented timing check.
+    {
+        auto cpu = create_cpu_backend(4);
+        auto pipe = build_portrait_pipeline(src, specs, true, 4.0f);
+        ExecuteOptions opts;
+        opts.tile_size = 128;
+        opts.ensure_host_output = true;
+        ExecutionStats st;
+        auto out = pipe.graph.execute(pipe.output_id, pipe.output_port, *cpu, host_pool, opts, &st);
+        PF_EXPECT(out != nullptr, "CPU segmented timing output null");
+        PF_EXPECT(st.total_ms > 0.0, "CPU total_ms must be > 0");
+        PF_EXPECT(st.phases.compute_ms > 0.0, "CPU compute_ms must be > 0");
+        PF_EXPECT(st.phases.composite_ms >= 0.0, "CPU composite_ms must be >= 0");
+        PF_EXPECT(st.phases.h2d_ms == 0.0 && st.phases.d2h_ms == 0.0 && st.phases.sync_wait_ms == 0.0,
+                  "CPU should report zero device transfer/sync phases");
+        const double sum = st.phases.h2d_ms + st.phases.compute_ms + st.phases.composite_ms +
+                           st.phases.d2h_ms + st.phases.sync_wait_ms + st.phases.graph_overhead_ms;
+        PF_EXPECT(std::fabs(sum - st.total_ms) < 0.05,
+                  "CPU phase sum (" + std::to_string(sum) + ") must match total_ms (" +
+                      std::to_string(st.total_ms) + ")");
+    }
+
+    // 2. OpenCL backend segmented timing check (cold upload, GPU-only no D2H, and readback D2H).
+    auto ocl = create_opencl_backend();
+    if (ocl && ocl->is_available()) {
+        ImagePtr cold_src = src->clone();
+        auto pipe = build_portrait_pipeline(cold_src, specs, true, 4.0f);
+
+        ExecuteOptions cold_opts;
+        cold_opts.tile_size = 128;
+        cold_opts.ensure_host_output = true;
+        ExecutionStats cold_st;
+        pipe.graph.execute(pipe.output_id, pipe.output_port, *ocl, host_pool, cold_opts, &cold_st);
+        PF_EXPECT(cold_st.phases.h2d_ms > 0.0, "OpenCL cold run must record positive h2d_ms");
+        PF_EXPECT(cold_st.phases.d2h_ms > 0.0, "OpenCL readback run must record positive d2h_ms");
+        PF_EXPECT(cold_st.phases.sync_wait_ms >= 0.0, "OpenCL sync_wait_ms must be >= 0");
+        if (cold_st.phases.has_gpu_kernel_timing) {
+            PF_EXPECT(cold_st.phases.gpu_kernel_ms > 0.0,
+                      "OpenCL profiling-enabled queue must record positive gpu_kernel_ms");
+        }
+        const double cold_sum = cold_st.phases.h2d_ms + cold_st.phases.compute_ms +
+                                cold_st.phases.composite_ms + cold_st.phases.d2h_ms +
+                                cold_st.phases.sync_wait_ms + cold_st.phases.graph_overhead_ms;
+        PF_EXPECT(std::fabs(cold_sum - cold_st.total_ms) < 0.05,
+                  "OpenCL phase sum must match total_ms");
+
+        // GPU-only full recompute (source already on device, no D2H readback).
+        ExecuteOptions dev_opts = cold_opts;
+        dev_opts.ensure_host_output = false;
+        dev_opts.force_full_recompute = true;
+        ExecutionStats dev_st;
+        pipe.graph.execute(pipe.output_id, pipe.output_port, *ocl, host_pool, dev_opts, &dev_st);
+        PF_EXPECT(dev_st.phases.h2d_ms == 0.0, "Warm source should have zero h2d_ms");
+        PF_EXPECT(dev_st.phases.d2h_ms == 0.0, "GPU-only run must have zero d2h_ms");
+        PF_EXPECT(dev_st.phases.compute_ms + dev_st.phases.sync_wait_ms > 0.0,
+                  "GPU-only run must record compute/sync time");
+    }
+}
+
 }  // namespace portraitflow_tests
